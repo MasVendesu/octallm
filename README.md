@@ -126,8 +126,15 @@ Decode is bandwidth-bound: `TPS ≈ bandwidth / bytes_per_token`.
 | Mode | Weights on device | Bytes/token (batch 1) | Theoretical | Realistic |
 |---|---|---|---|---|
 | Q4 (`--quant q4`) | ≈28 GB | ≈1.6 GB | ≈1100 tok/s | **550–800 tok/s** single stream |
+| Q4 + 1 M context + int8 KV | ≈28 GB | ≈2.0 GB | ≈900 tok/s | **450–600 tok/s** (×4 concurrent ≈1.5–1.8 k aggregate) |
 | Q8 (`--quant q8`) | ≈56 GB | ≈3.2 GB | ≈560 tok/s | **280–400 tok/s** single stream |
 | bf16 | ≈112 GB | needs ≥112 GB → not supported on 96 GB | — | — |
+
+**Long-context workloads (1 M-token requests)**: with `--kv-dtype int8` (default)
+the KV cache costs ≈10.3 KB/token instead of 20.6 KB, so decode traffic at 1.1 M
+context drops from ≈2.4 GB to ≈2.0 GB per token and **4 concurrent 1 M-context
+requests** fit in 96 GB. That yields ≈450–600 tok/s single stream and **≈1.5–1.8 k
+tok/s aggregate at 4 concurrent 1 M contexts** (see [docs/CAPACITY.md](docs/CAPACITY.md)).
 
 Aggregate throughput grows with batch size up to the point where all 256 experts
 are touched every step (≈32 B params ≈ 16 GB per step at Q4):
