@@ -392,17 +392,21 @@ fn build_request(
             Some("unsupported_value"),
         ));
     }
-    if prompt_tokens.len() + max_new_tokens > state.info.max_seq_len {
+    if prompt_tokens.len() >= state.info.max_seq_len {
         return Err(bad_request(
             format!(
-                "prompt ({} tokens) + max_tokens ({max_new_tokens}) exceeds the configured \
-                 max_seq_len ({})",
+                "prompt ({} tokens) exceeds the configured max_seq_len ({})",
                 prompt_tokens.len(),
                 state.info.max_seq_len
             ),
             Some("context_length_exceeded"),
         ));
     }
+    // Clients routinely send huge `max_tokens` values (128000 is common). Clamp
+    // the *generation* budget to what is left instead of rejecting the request;
+    // the client sees a normal completion with finish_reason="length".
+    let remaining = state.info.max_seq_len - prompt_tokens.len();
+    let max_new_tokens = max_new_tokens.min(remaining).max(1);
     Ok(GenerateRequest {
         prompt_tokens,
         max_new_tokens,

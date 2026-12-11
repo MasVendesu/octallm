@@ -7,9 +7,26 @@
 
 use octallm_engine::{Engine, Event, GenerateRequest, Metrics};
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Health of the engine thread, shared with the HTTP handlers.
+#[derive(Debug, Default)]
+pub struct WorkerStatus {
+    pub alive: AtomicBool,
+    /// consecutive failed/panicked steps since the last success
+    pub consecutive_failures: AtomicU64,
+    /// milliseconds since the process start of the last successful step
+    pub last_step_age_ms: AtomicU64,
+}
+
+impl WorkerStatus {
+    pub fn is_healthy(&self) -> bool {
+        self.alive.load(Ordering::Relaxed) && self.consecutive_failures.load(Ordering::Relaxed) < 3
+    }
+}
 
 /// Messages sent from HTTP handlers to the engine thread.
 pub enum WorkerMsg {
@@ -32,14 +49,23 @@ pub fn spawn(
     mut engine: Engine,
     rx: Receiver<WorkerMsg>,
     metrics: Arc<Mutex<Metrics>>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
+) -> (std::thread::JoinHandle<()>, Arc<WorkerStatus>) {
+    let status = Arc::new(WorkerStatus::default());
+    status.alive.store(true, Ordering::Relaxed);
+    let st = status.clone();
+    let handle = std::thread::Builder::new()
         .name("octallm-engine".to_string())
-        .spawn(move || run(&mut engine, rx, &metrics))
-        .expect("spawn engine thread")
+        .spawn(move || run(&mut engine, rx, &metrics, &st))
+        .expect("spawn engine thread");
+    (handle, status)
 }
 
-fn run(engine: &mut Engine, rx: Receiver<WorkerMsg>, metrics: &Arc<Mutex<Metrics>>) {
+fn run(
+    engine: &mut Engine,
+    rx: Receiver<WorkerMsg>,
+    metrics: &Arc<Mutex<Metrics>>,
+    status: &Arc<WorkerStatus>,
+) {
     // CUDA contexts are thread-affine: bind the model's context to this thread.
     engine.model.backend.attach_thread();
     tracing::info!("engine worker started (backend {})", engine.model.backend_name());
@@ -69,14 +95,29 @@ fn run(engine: &mut Engine, rx: Receiver<WorkerMsg>, metrics: &Arc<Mutex<Metrics
             // A bug in a kernel must not take the whole server down: fail the
             // in-flight requests and keep serving.
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.step())) {
-                Ok(Ok(_)) => {}
+                Ok(Ok(_)) => {
+                    status.consecutive_failures.store(0, Ordering::Relaxed);
+                    status.last_step_age_ms.store(0, Ordering::Relaxed);
+                }
                 Ok(Err(e)) => {
-                    tracing::error!("engine step failed: {e:#}");
+                    let n = status.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::error!("engine step failed ({n} in a row): {e:#}");
                     engine.abort_all();
+                    if n >= 5 {
+                        tracing::error!("engine is failing repeatedly; exiting so a supervisor can restart it");
+                        status.alive.store(false, Ordering::Relaxed);
+                        std::process::exit(1);
+                    }
                 }
                 Err(_) => {
-                    tracing::error!("engine step panicked; aborting in-flight requests");
+                    let n = status.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::error!("engine step panicked ({n} in a row); aborting in-flight requests");
                     engine.abort_all();
+                    if n >= 5 {
+                        tracing::error!("engine panicked repeatedly; exiting so a supervisor can restart it");
+                        status.alive.store(false, Ordering::Relaxed);
+                        std::process::exit(1);
+                    }
                 }
             }
         } else {
@@ -90,6 +131,7 @@ fn run(engine: &mut Engine, rx: Receiver<WorkerMsg>, metrics: &Arc<Mutex<Metrics
         *metrics.lock() = engine.metrics.clone();
     }
 
+    status.alive.store(false, Ordering::Relaxed);
     engine.abort_all();
     let m = engine.metrics.clone();
     *metrics.lock() = m.clone();

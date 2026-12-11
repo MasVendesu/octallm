@@ -83,6 +83,7 @@ pub(crate) struct AppState {
     pub info: Arc<EngineInfo>,
     pub api_key: Option<Arc<String>>,
     pub started: Instant,
+    pub worker_status: Arc<crate::serve::worker::WorkerStatus>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -178,7 +179,7 @@ pub fn run(args: &ServeArgs, verbose: bool) -> Result<()> {
     let metrics = Arc::new(Mutex::new(engine.metrics.clone()));
 
     let (tx, rx) = std::sync::mpsc::channel::<WorkerMsg>();
-    let worker = worker::spawn(engine, rx, metrics.clone());
+    let (worker, worker_status) = worker::spawn(engine, rx, metrics.clone());
 
     let api_key = args
         .api_key
@@ -196,6 +197,7 @@ pub fn run(args: &ServeArgs, verbose: bool) -> Result<()> {
         info,
         api_key,
         started: Instant::now(),
+        worker_status,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -277,13 +279,25 @@ async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next
 // ---------------------------------------------------------------------------
 
 async fn health(State(state): State<AppState>) -> Response {
-    Json(json!({
-        "status": "ok",
+    // Liveness: a worker that keeps failing (kernel bug, OOM, ...) must make the
+    // orchestrator restart the container instead of silently returning 503s.
+    let healthy = state.worker_status.is_healthy();
+    let body = json!({
+        "status": if healthy { "ok" } else { "unhealthy" },
         "model": state.info.model_name,
         "backend": state.info.backend,
         "uptime_seconds": state.started.elapsed().as_secs_f64(),
-    }))
-    .into_response()
+        "engine_alive": state.worker_status.alive.load(std::sync::atomic::Ordering::Relaxed),
+        "consecutive_step_failures": state
+            .worker_status
+            .consecutive_failures
+            .load(std::sync::atomic::Ordering::Relaxed),
+    });
+    if healthy {
+        Json(body).into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+    }
 }
 
 async fn list_models(State(state): State<AppState>) -> Response {
