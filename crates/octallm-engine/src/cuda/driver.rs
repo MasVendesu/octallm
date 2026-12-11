@@ -469,6 +469,47 @@ impl Drop for Module {
     }
 }
 
+/// True when the per-kernel timing mode is enabled (cached).
+fn launch_stats() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(2);
+    match STATE.load(Ordering::Relaxed) {
+        2 => {
+            let on = std::env::var("OCTALLM_LAUNCH_STATS").is_ok();
+            STATE.store(on as u8, Ordering::Relaxed);
+            on
+        }
+        v => v == 1,
+    }
+}
+
+fn time_each_launch() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(2);
+    match STATE.load(Ordering::Relaxed) {
+        2 => {
+            let on = std::env::var("OCTALLM_TIME_EACH").is_ok();
+            STATE.store(on as u8, Ordering::Relaxed);
+            on
+        }
+        v => v == 1,
+    }
+}
+
+/// True when the debug single-step mode is enabled (cached).
+fn sync_each_launch() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(2);
+    match STATE.load(Ordering::Relaxed) {
+        2 => {
+            let on = std::env::var("OCTALLM_SYNC_EACH").is_ok();
+            STATE.store(on as u8, Ordering::Relaxed);
+            on
+        }
+        v => v == 1,
+    }
+}
+
 pub struct Stream {
     pub driver: Arc<Driver>,
     pub stream: CUstream,
@@ -513,6 +554,7 @@ impl Stream {
         smem: usize,
         args: &[Arg],
     ) -> Result<()> {
+        let t_host = std::time::Instant::now();
         let f = module.func(name)?;
         let mut raw = args.iter().map(|a| a.as_bytes()).collect::<Vec<_>>();
         let mut ptrs: Vec<*mut c_void> = raw
@@ -539,7 +581,46 @@ impl Stream {
                 name,
             )?;
         }
-        let _ = name;
+        if launch_stats() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNT: AtomicU64 = AtomicU64::new(0);
+            static NANOS: AtomicU64 = AtomicU64::new(0);
+            let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            let ns = NANOS.fetch_add(t_host.elapsed().as_nanos() as u64, Ordering::Relaxed)
+                + t_host.elapsed().as_nanos() as u64;
+            if n % 2000 == 0 {
+                tracing::info!(
+                    "launch stats: {n} launches, host overhead {:.2} us/launch",
+                    ns as f64 / n as f64 / 1000.0
+                );
+            }
+        }
+        // Profiling aid: `OCTALLM_TIME_EACH=1` times every kernel (synchronous) and
+        // logs the ones above 1 ms, so a pathological kernel is obvious.
+        if time_each_launch() {
+            use std::time::Instant;
+            let t0 = Instant::now();
+            // SAFETY: the stream belongs to this context and is valid.
+            unsafe {
+                let _ = (self.driver.cuStreamSynchronize)(self.stream);
+            }
+            let dt = t0.elapsed();
+            if dt.as_micros() > 1000 {
+                tracing::warn!("slow kernel {name}: {dt:?}");
+            }
+        }
+        // Debug aid: `OCTALLM_SYNC_EACH=1` synchronises after every launch so a
+        // failing kernel is reported by name instead of at the next sync point.
+        if sync_each_launch() {
+            // SAFETY: the stream belongs to this context and is valid.
+            unsafe {
+                ck(
+                    &self.driver,
+                    (self.driver.cuStreamSynchronize)(self.stream),
+                    name,
+                )?;
+            }
+        }
         Ok(())
     }
 }

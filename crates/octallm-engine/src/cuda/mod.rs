@@ -108,6 +108,10 @@ struct Scratch {
     q_tile: usize,
     /// level-0 top-k output capacity per query (n_chunks0 * group_budget)
     cand_cap: usize,
+    /// hyper-connection mixer intermediates (down proj f32, activated bf16, up proj)
+    hc_low_f32: ActId,
+    hc_low_bf16: ActId,
+    hc_wv: ActId,
 }
 
 /// Cheap availability probe (used by tests to skip gracefully).
@@ -490,6 +494,9 @@ impl Backend for CudaBackend {
         let moe_out_part = self.alloc(Shape::new(assignments, dims.hidden_size.max(1)));
         let shared_gate = self.alloc_f32(nmax);
         let split_out = self.alloc(Shape::new(nmax, 2 * dims.moe_intermediate.max(1)));
+        let hc_low_f32 = self.alloc_raw(self.dims.nmax * self.dims.hc_lowrank.max(1) * 4, TDType::F32, self.dims.nmax * self.dims.hc_lowrank.max(1));
+        let hc_low_bf16 = self.alloc_raw(self.dims.nmax * self.dims.hc_lowrank.max(1) * 2, TDType::BF16, self.dims.nmax * self.dims.hc_lowrank.max(1));
+        let hc_wv = self.alloc_raw(self.dims.nmax * self.dims.hc_count * self.dims.hidden_size * 2, TDType::BF16, self.dims.nmax * self.dims.hc_count * self.dims.hidden_size);
         self.scratch = Some(Scratch {
             cos,
             sin,
@@ -511,6 +518,9 @@ impl Backend for CudaBackend {
             score_stride,
             q_tile,
             cand_cap,
+            hc_low_f32,
+            hc_low_bf16,
+            hc_wv,
         });
     }
 
@@ -975,6 +985,10 @@ impl Backend for CudaBackend {
         let _ = self.matmul_t(w, x, out, n);
     }
 
+    fn linear_f32(&mut self, w: WeightId, x: ActId, out: ActId, n: usize) {
+        let _ = self.gemv_t(w, x, out, n, true);
+    }
+
     fn linear_silu_mul(&mut self, w: WeightId, x: ActId, out: ActId, n: usize) {
         let inter = self.w(w).rows / 2;
         let split = self.sc().split_out;
@@ -1099,35 +1113,45 @@ impl Backend for CudaBackend {
     }
 
     fn hc_mix(&mut self, normed: ActId, down: WeightId, up: WeightId, out: ActId, n: usize) {
-        let hch = self.w(down).cols;
+        // Two bandwidth-optimal GEMVs instead of one block-per-token fused kernel:
+        // the fused version ran on a single SM per token (~1.8 ms per call) and
+        // had a broken warp/lane reduction in the down-projection.
         let low = self.w(down).rows;
+        let hch = self.w(up).rows;
         let hc = self.dims.hc_count;
-        let h = hch / hc;
-        let gs = self.w(down).quant.group();
-        let (dp, up_p) = (self.w(down).ptr, self.w(up).ptr);
-        let name = match self.w(down).quant {
-            Quant::Int4 { .. } => "k_hc_mix_q4",
-            Quant::Int8 { .. } => "k_hc_mix_q8",
-            Quant::Bf16 => "k_hc_mix_bf16",
-            Quant::F32 => "k_hc_mix_f32",
-        };
-        let smem = (low + hch) * 4;
+        let h = self.dims.hidden_size;
+        let (low_f, low_b) = (self.sc().hc_low_f32, self.sc().hc_low_bf16);
+        let wv = self.sc().hc_wv;
+        if self.gemv_t(down, normed, low_f, n, true).is_err() {
+            return;
+        }
         let _ = self.launch(
-            name,
-            (1, 1, 1),
+            "k_hc_low_act",
+            (((n * low + 255) / 256) as u32, 1, 1),
             (256, 1, 1),
-            smem,
+            0,
             &[
-                Arg::Ptr(dp),
-                Arg::Ptr(up_p),
-                Arg::I32(hch as i32),
-                Arg::I32(low as i32),
+                Arg::Ptr(self.ptr(low_f)),
+                Arg::Ptr(self.ptr(low_b)),
+                Arg::I32((n * low) as i32),
                 Arg::I32(hc as i32),
-                Arg::I32(h as i32),
-                Arg::I32(gs as i32),
+            ],
+        );
+        if self.gemv_t(up, low_b, wv, n, false).is_err() {
+            return;
+        }
+        let _ = self.launch(
+            "k_hc_combine",
+            (((h + 255) / 256) as u32, n as u32, 1),
+            (256, 1, 1),
+            0,
+            &[
+                Arg::Ptr(self.ptr(wv)),
                 Arg::Ptr(self.ptr(normed)),
                 Arg::Ptr(self.ptr(out)),
                 Arg::I32(n as i32),
+                Arg::I32(h as i32),
+                Arg::I32(hc as i32),
             ],
         );
     }
@@ -1847,6 +1871,15 @@ impl Backend for CudaBackend {
         unsafe {
             let _ = (self.dev.driver.cuCtxSetCurrent)(self.dev.ctx);
         }
+    }
+
+    fn check(&self, label: &str) -> anyhow::Result<()> {
+        if std::env::var_os("OCTALLM_SYNC_EACH").is_none() {
+            return Ok(());
+        }
+        self.stream
+            .sync()
+            .map_err(|e| anyhow::anyhow!("checkpoint '{label}': {e:#}"))
     }
 
     fn free_memory(&self) -> u64 {

@@ -326,6 +326,11 @@ pub trait Backend: Send {
 
     // ---------------- linear algebra ----------------
     fn linear(&mut self, w: WeightId, x: ActId, out: ActId, n: usize);
+    /// Like [`Backend::linear`] but writes f32 (the lm_head logits buffer is f32;
+    /// writing bf16 into it makes the sampler read garbage).
+    fn linear_f32(&mut self, w: WeightId, x: ActId, out: ActId, n: usize) {
+        self.linear(w, x, out, n);
+    }
     /// `out (n, inter) = silu(gate) * up` where `w` is `(2*inter, in)`.
     fn linear_silu_mul(&mut self, w: WeightId, x: ActId, out: ActId, n: usize);
     /// `out = x @ W^T + res`
@@ -506,6 +511,12 @@ pub trait Backend: Send {
     /// Make the device context current on the calling thread (CUDA contexts are
     /// thread-affine; the engine worker runs on its own thread).
     fn attach_thread(&self) {}
+    /// Debug checkpoint: with `OCTALLM_SYNC_EACH=1` this synchronises and reports
+    /// the failing *phase* (the CUDA error is sticky, so the first checkpoint after
+    /// a bad kernel names it).
+    fn check(&self, _label: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn device_memory_used(&self) -> u64 {
         0
     }

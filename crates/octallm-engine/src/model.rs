@@ -242,6 +242,7 @@ impl Model {
         self.backend.embed_gather(self.w.embed, self.ws.ids, self.ws.x, n);
         self.dump("emb", self.ws.x, n * h);
         self.backend.hc_broadcast(self.ws.x, self.ws.hyper, n);
+        self.backend.check("embed")?;
 
         let use_index = meta
             .kv_len_of_token
@@ -268,6 +269,7 @@ impl Model {
                     self.dump("l1.ple_emb", self.ws.ple_emb, n * g.ple_embed_dim);
                 }
                 self.backend.linear(plew.key_proj, self.ws.ple_emb, self.ws.ple_key, n);
+        self.backend.check("ple.key_proj")?;
                 if layer == 1 {
                     self.dump("l1.ple_key_proj", self.ws.ple_key, n * hch);
                 }
@@ -296,6 +298,7 @@ impl Model {
                 }
                 self.backend.gate_dot(self.ws.ple_qn, self.ws.ple_gatev, self.ws.ple_gate, n, hc, h);
                 self.backend.linear(plew.value_proj, self.ws.ple_emb, self.ws.x, n);
+        self.backend.check("ple.value_proj")?;
                 if layer == 1 {
                     self.dump("l1.ple_value_proj", self.ws.x, n * h);
                 }
@@ -329,6 +332,7 @@ impl Model {
                     self.dump("l1.ple_out", self.ws.ple_conv, n * hch);
                 }
                 self.backend.add(self.ws.hyper, self.ws.ple_conv, self.ws.hyper, n * hch);
+        self.backend.check("ple.block_end")?;
             }
 
             // ---------- attention branch ----------
@@ -336,6 +340,7 @@ impl Model {
                 .rmsnorm(self.ws.hyper, lw.attn_norm, self.ws.normed, n, h, g.rms_norm_eps, true);
             self.backend.hc_mix(self.ws.normed, lw.attn_down, lw.attn_up, self.ws.mixed, n);
             self.backend.hc_inject_weights(self.ws.normed, lw.attn_inject, self.ws.inj, n);
+        self.backend.check("attn.hc_end")?;
             if layer == 0 {
                 self.dump("attn_hc.0", self.ws.mixed, n * h);
                 self.dump("attn_hc.1", self.ws.hyper, n * hch);
@@ -347,6 +352,7 @@ impl Model {
                 self.backend.linear(lw.in_z, self.ws.mixed, self.ws.lin_z, n);
                 self.backend.linear(lw.in_b, self.ws.mixed, self.ws.lin_b, n);
                 self.backend.linear(lw.in_a, self.ws.mixed, self.ws.lin_a, n);
+        self.backend.check("la.in_proj_end")?;
                 if layer == 0 {
                     self.dump("in_qkv", self.ws.lin_qkv, n * g.la_conv_dim);
                     self.dump("in_z", self.ws.lin_z, n * g.la_value_dim);
@@ -391,12 +397,14 @@ impl Model {
                     self.dump("la_norm", self.ws.la_normed, n * g.la_value_dim);
                 }
                 self.backend.linear(lw.out_proj, self.ws.la_normed, self.ws.attn_out, n);
+        self.backend.check("la.out_proj_end")?;
                 if layer == 0 {
                     self.dump("out_proj", self.ws.attn_out, n * h);
                 }
             } else {
                 self.backend.linear(lw.q_proj, self.ws.mixed, self.ws.qproj, n);
                 self.backend.linear(lw.k_proj, self.ws.mixed, self.ws.kproj, n);
+                self.backend.check("attn.k_proj")?;
                 self.backend.linear(lw.v_proj, self.ws.mixed, self.ws.vproj, n);
                 self.backend.qkv_norm_rope(
                     self.cache,
@@ -413,6 +421,7 @@ impl Model {
                     n,
                 );
                 self.backend.kv_append(self.cache, layer, self.ws.k, self.ws.v, n);
+                self.backend.check("attn.kv_append")?;
                 self.backend.indexer_update(
                     self.cache,
                     layer,
@@ -474,6 +483,7 @@ impl Model {
             }
             self.backend
                 .moe_router(lw.router, self.ws.mixed, self.ws.moe_idx, self.ws.moe_w, n);
+                self.backend.check("moe.router")?;
             self.backend.moe_experts(
                 lw.experts_gate_up,
                 lw.experts_down,
@@ -487,10 +497,12 @@ impl Model {
                 self.dump("experts", self.ws.mlp_out, n * h);
             }
             self.backend.add(self.ws.shared_y, self.ws.mlp_out, self.ws.mlp_out, n * h);
+            self.backend.check("moe.shared+experts")?;
             if layer == 0 {
                 self.dump("moe", self.ws.mlp_out, n * h);
             }
             self.backend.hc_inject(self.ws.hyper, self.ws.mlp_out, self.ws.inj, n);
+            self.backend.check("moe.hc_inject")?;
             if self.dump_layers {
                 let d = self.backend.download_f32(self.ws.hyper, n * hch);
                 self.layer_dumps.push(d);
@@ -508,11 +520,14 @@ impl Model {
             self.layer_dumps.push(d);
         }
         self.dump("mixer", self.ws.x_final, n * h);
+        self.backend.check("final.rmsnorm+hmix")?;
         self.backend.upload_u32(self.ws.rows_last, last_rows);
+        self.backend.check("final.upload_rows")?;
         self.backend
             .gather_rows(self.ws.x_final, self.ws.rows_last, self.ws.hidden_last, nseq, h);
         self.backend
-            .linear(self.w.lm_head, self.ws.hidden_last, self.ws.logits, nseq);
+            .linear_f32(self.w.lm_head, self.ws.hidden_last, self.ws.logits, nseq);
+        self.backend.check("final.gather+lm_head")?;
         self.backend.topk_logits(
             self.ws.logits,
             self.ws.topk_v,
@@ -521,6 +536,7 @@ impl Model {
             g.vocab_size,
             TOPK_LOGITS,
         );
+        self.backend.check("final.topk_logits")?;
         Ok(())
     }
 

@@ -225,13 +225,20 @@ extern "C" __global__ void k_gate_dot(const bf16* a, const bf16* b, float* out, 
     int t = blockIdx.x;
     if (t >= n) return;
     float inv = rsqrtf((float)h);
+    // block-wide reduction (blockDim is 256, so a warp reduce alone is not enough)
+    __shared__ float ssum;
     for (int s = 0; s < hc; s++) {
         const bf16* pa = a + ((size_t)t * hc + s) * h;
         const bf16* pb = b + ((size_t)t * hc + s) * h;
+        if (threadIdx.x == 0) ssum = 0.0f;
+        __syncthreads();
         float local = 0.0f;
         for (int c = threadIdx.x; c < h; c += blockDim.x) local += b2f(pa[c]) * b2f(pb[c]);
         local = warp_reduce_sum(local);
-        if (threadIdx.x == 0) out[t * hc + s] = local * inv;
+        if ((threadIdx.x & 31) == 0) atomicAdd(&ssum, local);
+        __syncthreads();
+        if (threadIdx.x == 0) out[t * hc + s] = ssum * inv;
+        __syncthreads();
     }
 }
 
@@ -535,6 +542,7 @@ __device__ __forceinline__ void hc_mix_body(const unsigned char* D, const unsign
     float* lowv = smem_hc;
     float* wv = smem_hc + low;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int nwarps = blockDim.x >> 5;
     int d_row_data = (QT_D == 4) ? (hch / 2) : ((QT_D == 0) ? (hch * 2) : hch);
     int d_groups = (hch + gs - 1) / gs;
     int u_row_data = (QT_U == 4) ? (low / 2) : ((QT_U == 0) ? (low * 2) : low);
@@ -543,7 +551,8 @@ __device__ __forceinline__ void hc_mix_body(const unsigned char* D, const unsign
     const bf16* u_scales = (const bf16*)(U + (size_t)hch * u_row_data);
     for (int t = 0; t < n; t++) {
         const bf16* nr = normed + (size_t)t * hch;
-        for (int j = threadIdx.x; j < low; j += blockDim.x) {
+        // one warp per output row: lanes split the reduction over `hch`
+        for (int j = warp; j < low; j += nwarps) {
             const unsigned char* wrow = D + (size_t)j * d_row_data;
             const bf16* srow = d_scales + (size_t)j * d_groups;
             float local = 0.0f;
@@ -552,7 +561,7 @@ __device__ __forceinline__ void hc_mix_body(const unsigned char* D, const unsign
             if (lane == 0) lowv[j] = silu_f(local / (float)hc);
         }
         __syncthreads();
-        for (int c = warp; c < hch; c += 8) {
+        for (int c = warp; c < hch; c += nwarps) {
             const unsigned char* wrow = U + (size_t)c * u_row_data;
             const bf16* srow = u_scales + (size_t)c * u_groups;
             float local = 0.0f;
@@ -579,6 +588,25 @@ __device__ __forceinline__ void hc_mix_body(const unsigned char* D, const unsign
                                     int n) {                                                      \
         hc_mix_body<QD, QU>(D, U, hch, low, hc, h, gs, normed, out, n);                            \
     }
+// silu(x/hc) applied to the low-rank vector, emitted as bf16 for the up-projection
+extern "C" __global__ void k_hc_low_act(const float* in, bf16* out, int len, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < len) out[i] = f2b(silu_f(in[i] / (float)hc));
+}
+
+// out[t,c] = mean_s sigmoid(wv[t, s*h+c]) * normed[t, s*h+c]
+extern "C" __global__ void k_hc_combine(const bf16* wv, const bf16* normed, bf16* out, int n, int h, int hc) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    if (c >= h || t >= n) return;
+    float acc = 0.0f;
+    for (int s = 0; s < hc; s++) {
+        int idx = s * h + c;
+        acc += sigmoid_f(b2f(wv[(size_t)t * hc * h + idx])) * b2f(normed[(size_t)t * hc * h + idx]);
+    }
+    out[(size_t)t * h + c] = f2b(acc / (float)hc);
+}
+
 GEN_HC_MIX(k_hc_mix_q4, 4, 4)
 GEN_HC_MIX(k_hc_mix_q8, 8, 8)
 GEN_HC_MIX(k_hc_mix_bf16, 0, 0)
@@ -590,12 +618,18 @@ extern "C" __global__ void k_hc_inject_weights(const bf16* W, const bf16* normed
     int t = blockIdx.x;
     if (t >= n) return;
     const bf16* nr = normed + (size_t)t * hch;
+    __shared__ float sdot;
     for (int j = 0; j < hc; j++) {
         const bf16* wrow = W + (size_t)j * hch;
+        if (threadIdx.x == 0) sdot = 0.0f;
+        __syncthreads();
         float local = 0.0f;
         for (int i = threadIdx.x; i < hch; i += blockDim.x) local += b2f(wrow[i]) * b2f(nr[i]);
         local = warp_reduce_sum(local);
-        if (threadIdx.x == 0) out[t * hc + j] = 2.0f * sigmoid_f(local / (float)hc);
+        if ((threadIdx.x & 31) == 0) atomicAdd(&sdot, local);
+        __syncthreads();
+        if (threadIdx.x == 0) out[t * hc + j] = 2.0f * sigmoid_f(sdot / (float)hc);
+        __syncthreads();
     }
 }
 
@@ -1613,10 +1647,15 @@ extern "C" __global__ void k_shared_gate(const bf16* w, const bf16* x, int n, in
     int t = blockIdx.x;
     if (t >= n) return;
     const bf16* xr = x + (size_t)t * h;
+    __shared__ float sacc;
+    if (threadIdx.x == 0) sacc = 0.0f;
+    __syncthreads();
     float acc = 0.0f;
     for (int i = threadIdx.x; i < h; i += blockDim.x) acc += b2f(w[i]) * b2f(xr[i]);
     acc = warp_reduce_sum(acc);
-    if (threadIdx.x == 0) out[t] = sigmoid_f(acc);
+    if ((threadIdx.x & 31) == 0) atomicAdd(&sacc, acc);
+    __syncthreads();
+    if (threadIdx.x == 0) out[t] = sigmoid_f(sacc);
 }
 
 // ===========================================================================
@@ -1669,29 +1708,37 @@ extern "C" __global__ void k_topk_logits(const float* logits, int n, int vocab, 
             cidx[i] = 0;
         }
         __syncthreads();
+        // Standard XOR-partner bitonic network, ascending. Every partner index is
+        // `i ^ stride < pad`, so the whole network stays inside the (pad) slots.
         for (int size = 2; size <= pad; size <<= 1) {
             for (int stride = size >> 1; stride > 0; stride >>= 1) {
-                for (int i = threadIdx.x; i < pad / 2; i += nthreads) {
-                    int a = i + ((i / stride) << 1) * stride - (i % stride);
-                    int b = a + stride;
-                    bool desc = (((a / size) & 1) == 0);
-                    bool swap = desc ? (cvals[a] < cvals[b]) : (cvals[a] > cvals[b]);
+                for (int i = threadIdx.x; i < pad; i += nthreads) {
+                    int b = i ^ stride;
+                    if (b <= i) continue;
+                    bool up = ((i & size) == 0);
+                    bool swap = up ? (cvals[i] > cvals[b]) : (cvals[i] < cvals[b]);
                     if (swap) {
-                        float tv = cvals[a];
-                        cvals[a] = cvals[b];
+                        float tv = cvals[i];
+                        cvals[i] = cvals[b];
                         cvals[b] = tv;
-                        u32 ti = cidx[a];
-                        cidx[a] = cidx[b];
+                        u32 ti = cidx[i];
+                        cidx[i] = cidx[b];
                         cidx[b] = ti;
                     }
                 }
                 __syncthreads();
             }
         }
-    }
-    for (int i = threadIdx.x; i < k; i += nthreads) {
-        vals_out[(size_t)row * k + i] = cvals[i];
-        idx_out[(size_t)row * k + i] = cidx[i];
+        // ascending: the k largest sit at the tail (padding is -inf at the front)
+        for (int i = threadIdx.x; i < k; i += nthreads) {
+            vals_out[(size_t)row * k + i] = cvals[pad - 1 - i];
+            idx_out[(size_t)row * k + i] = cidx[pad - 1 - i];
+        }
+    } else {
+        for (int i = threadIdx.x; i < k; i += nthreads) {
+            vals_out[(size_t)row * k + i] = cvals[i];
+            idx_out[(size_t)row * k + i] = cidx[i];
+        }
     }
 }
 
