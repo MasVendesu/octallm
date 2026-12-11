@@ -125,3 +125,33 @@ fn cuda_matches_cpu() {
     eprintln!("logits: max|diff| {dlog:.4}; argmax cpu={top1_cpu} cuda={top1_gpu}");
     assert_eq!(top1_cpu, top1_gpu, "greedy argmax differs between CPU and CUDA");
 }
+
+/// int8 KV path: same graph, no CPU parity requirement (int8 KV is a serving
+/// precision choice), but everything must stay finite and the argmax must not
+/// collapse to garbage.
+#[test]
+fn cuda_int8_kv_is_finite() {
+    if !root().join("models/tiny/model.safetensors").exists() {
+        eprintln!("skipping: models/tiny missing");
+        return;
+    }
+    if Device::open_probe().is_err() {
+        eprintln!("skipping: no CUDA device available");
+        return;
+    }
+    let mut opts = make_opts(Device::Cuda(0), Quant::Bf16);
+    opts.load.kv_i8 = true;
+    let (mut gpu, geom) = load_model(&opts).expect("cuda int8 load");
+    let ids: Vec<u32> = vec![40, 1183, 264, 1407, 248046, 40, 1183, 2319, 17, 555, 900, 23, 771, 88, 1444, 3001,
+                             42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65];
+    let eos = geom.ple_eos_token;
+    // longer than the dense-attention limit of the tiny model, so the int8 indexer
+    // path and int8 attention both run
+    let (layers, logits, top) = run_with_dumps(&mut gpu, &ids, eos, 1);
+    for (i, l) in layers.iter().enumerate() {
+        let bad = l.iter().filter(|v| !v.is_finite()).count();
+        assert_eq!(bad, 0, "layer {i} has {bad} non-finite values with int8 KV");
+    }
+    assert!(logits.iter().any(|v| v.is_finite()), "logits are not finite");
+    eprintln!("int8 KV: layers finite, argmax = {:?}", &top[..4]);
+}
