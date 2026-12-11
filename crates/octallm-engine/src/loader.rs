@@ -291,7 +291,7 @@ impl Loader {
     }
 
     fn load_vector(&self, backend: &mut dyn Backend, suffix: &str, required: bool) -> Result<WeightId> {
-        self.load_matrix(backend, suffix, Quant::F32, required)
+        self.load_matrix(backend, suffix, Quant::Bf16, required)
     }
 
     /// Loads the n-gram table: either from a quantized cache file or straight
@@ -404,7 +404,7 @@ impl Loader {
             let attn_inject = self.load_matrix(
                 backend,
                 &format!("{p}attn_hyper_connection.block_inject_weight.weight"),
-                Quant::F32,
+                Quant::Bf16,
                 true,
             )?;
             let mlp_norm = self.load_vector(backend, &format!("{p}mlp_hyper_connection.hc_norm.weight"), true)?;
@@ -419,7 +419,7 @@ impl Loader {
             let mlp_inject = self.load_matrix(
                 backend,
                 &format!("{p}mlp_hyper_connection.block_inject_weight.weight"),
-                Quant::F32,
+                Quant::Bf16,
                 true,
             )?;
             let router = self.load_matrix(backend, &format!("{p}mlp.gate.weight"), quant, true)?;
@@ -430,7 +430,7 @@ impl Loader {
             let shared_down =
                 self.load_matrix(backend, &format!("{p}mlp.shared_expert.down_proj.weight"), quant, true)?;
             let shared_gate_sig =
-                self.load_matrix(backend, &format!("{p}mlp.shared_expert_gate.weight"), Quant::F32, true)?;
+                self.load_matrix(backend, &format!("{p}mlp.shared_expert_gate.weight"), Quant::Bf16, true)?;
 
             let (in_qkv, in_z, in_b, in_a, conv1d, a_log, dt_bias, la_norm, out_proj);
             let (q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, indexer_qk, indexer_q_norm, indexer_k_norm);
@@ -439,7 +439,7 @@ impl Loader {
                 in_z = self.load_matrix(backend, &format!("{p}linear_attn.in_proj_z.weight"), quant, true)?;
                 in_b = self.load_matrix(backend, &format!("{p}linear_attn.in_proj_b.weight"), quant, true)?;
                 in_a = self.load_matrix(backend, &format!("{p}linear_attn.in_proj_a.weight"), quant, true)?;
-                conv1d = self.load_matrix(backend, &format!("{p}linear_attn.conv1d.weight"), quant, true)?;
+                conv1d = self.load_matrix(backend, &format!("{p}linear_attn.conv1d.weight"), Quant::Bf16, true)?;
                 a_log = self.load_vector(backend, &format!("{p}linear_attn.A_log"), true)?;
                 dt_bias = self.load_vector(backend, &format!("{p}linear_attn.dt_bias"), true)?;
                 la_norm = self.load_vector(backend, &format!("{p}linear_attn.norm.weight"), true)?;
@@ -484,7 +484,7 @@ impl Loader {
                     norm_key: self.load_vector(backend, &format!("{p}ple.norm_key.weight"), true)?,
                     norm_query: self.load_vector(backend, &format!("{p}ple.norm_query.weight"), true)?,
                     norm_conv: self.load_vector(backend, &format!("{p}ple.norm_conv.weight"), true)?,
-                    conv1d: self.load_matrix(backend, &format!("{p}ple.conv1d.weight"), quant, true)?,
+                    conv1d: self.load_matrix(backend, &format!("{p}ple.conv1d.weight"), Quant::Bf16, true)?,
                 })
             } else {
                 None
@@ -704,14 +704,16 @@ pub fn quantize_checkpoint(
             Ok(v) => v,
             Err(_) => continue,
         };
-        // Small control tensors (norm weights, inject projections, expert gate) stay
-        // fp32: they are read by kernels that need exact vectors and are tiny.
+        // Small control tensors (norm weights, conv kernels, inject projections, the
+        // expert gate) are stored as bf16: they are read by kernels as bf16 vectors
+        // and are tiny. bf16 is also exactly the checkpoint dtype, so this is lossless.
         let q = if info.shape.len() == 1
             || name.contains("block_inject")
             || name.contains("shared_expert_gate")
+            || name.contains("conv1d")
             || rows * cols <= 16384
         {
-            Quant::F32
+            Quant::Bf16
         } else {
             quant
         };

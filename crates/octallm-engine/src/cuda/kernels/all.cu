@@ -437,15 +437,15 @@ GEN_HC_MIX(k_hc_mix_bf16, 0, 0)
 GEN_HC_MIX(k_hc_mix_f32, 1, 1)
 
 // injection weights: out[n,hc] = 2*sigmoid((W @ normed)/hc)
-extern "C" __global__ void k_hc_inject_weights(const float* W, const bf16* normed, float* out,
+extern "C" __global__ void k_hc_inject_weights(const bf16* W, const bf16* normed, float* out,
                                                int n, int hc, int hch) {
     int t = blockIdx.x;
     if (t >= n) return;
     const bf16* nr = normed + (size_t)t * hch;
     for (int j = 0; j < hc; j++) {
-        const float* wrow = W + (size_t)j * hch;
+        const bf16* wrow = W + (size_t)j * hch;
         float local = 0.0f;
-        for (int i = threadIdx.x; i < hch; i += blockDim.x) local += wrow[i] * b2f(nr[i]);
+        for (int i = threadIdx.x; i < hch; i += blockDim.x) local += b2f(wrow[i]) * b2f(nr[i]);
         local = warp_reduce_sum(local);
         if (threadIdx.x == 0) out[t * hc + j] = 2.0f * sigmoid_f(local / (float)hc);
     }
@@ -1163,12 +1163,12 @@ extern "C" __global__ void k_moe_combine(const bf16* out_part, const u32* sorted
 }
 
 // sigmoid(shared_expert_gate @ x) per token
-extern "C" __global__ void k_shared_gate(const float* w, const bf16* x, int n, int h, float* out) {
+extern "C" __global__ void k_shared_gate(const bf16* w, const bf16* x, int n, int h, float* out) {
     int t = blockIdx.x;
     if (t >= n) return;
     const bf16* xr = x + (size_t)t * h;
     float acc = 0.0f;
-    for (int i = threadIdx.x; i < h; i += blockDim.x) acc += w[i] * b2f(xr[i]);
+    for (int i = threadIdx.x; i < h; i += blockDim.x) acc += b2f(w[i]) * b2f(xr[i]);
     acc = warp_reduce_sum(acc);
     if (threadIdx.x == 0) out[t] = sigmoid_f(acc);
 }

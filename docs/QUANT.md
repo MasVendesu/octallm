@@ -9,15 +9,17 @@ Weights are stored in one of four formats (`crates/octallm-core/src/quant.rs`):
 | `q4` | int4, symmetric, group size 128, fp16 scale | 0.5 + 0.03 | default; best TPS |
 | `q8` | int8, symmetric, group size 128, fp16 scale | 1.0 + 0.03 | higher quality, ~half TPS |
 | `bf16` | bfloat16 | 2.0 | exact checkpoint format |
-| `f32` | float32 | 4.0 | tiny models / debugging, and all small control tensors |
+| `bf16`-control | bfloat16 | 2.0 | norm weights, conv kernels, inject projections, expert gate (small tensors are stored in the checkpoint dtype) |
 
 Matrix `(out, in)` layout inside a blob: `[row-major packed data][fp16 scales]`
 (row-major data, one scale per `gs` elements along `in`). int4 nibbles are packed
 two per byte with `value = nibble - 8` (so the range is -8..7 symmetric).
 
-Small control tensors (norm weights, `block_inject_weight`, `shared_expert_gate`,
-anything with ≤16 384 elements) are always kept `f32` because kernels read them as
-vectors and they are negligible in size.
+Small control tensors (norm weights, `conv1d` kernels, `block_inject_weight`,
+`shared_expert_gate`, anything with ≤16 384 elements) are kept in **bf16** — the
+checkpoint dtype, so this is lossless — because the kernels read them as bf16
+vectors and they are negligible in size. (`f32` is only used by the CPU reference
+backend for its activations.)
 
 ## What is quantized
 
