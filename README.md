@@ -30,6 +30,7 @@ startup.
 | OpenAI server (`/v1/chat/completions`, `/v1/completions`, streaming SSE) | implemented (see `octallm serve --help`) |
 | Vision tower | not implemented (text-only; the checkpoint's vision weights are ignored) |
 | Speculative decoding / MTP | not implemented (MTP weights are not in this checkpoint) |
+| fp8 KV cache, tensor-core prefill GEMM, prefix caching | roadmap (see docs/CAPACITY.md) |
 
 The engine was developed and numerically validated against the reference
 implementation; the CUDA kernels cannot run in this development container (no GPU),
@@ -200,9 +201,13 @@ See [docs/VALIDATION.md](docs/VALIDATION.md) for what each test proves.
 ## Limitations
 
 * Text-only (no image/video input).
-* QSA token selection is supported up to 32 K tokens (the top-k selection window is
-  8192 compressed groups = 32 K tokens at `indexer_compress_ratio=4`); set
-  `--max-seq-len` accordingly. The model itself supports 1 M context.
+* QSA token selection now supports arbitrary context length (the top-k is scored in
+  256 MB query-tiles and merged hierarchically), so `--max-seq-len` can go up to the
+  model's native 1 M. See [docs/CAPACITY.md](docs/CAPACITY.md) for the memory math of
+  1 M-token requests.
+* Concurrency for very long contexts is limited by KV memory (≈20.6 KB/token): one
+  96 GB GPU fits ~2 × 1 M-context requests or ~4 × 700 K, not 16 × 700 K. fp8 KV
+  cache (roadmap) doubles that.
 * The sampler fetches the top-128 logits to the host; penalties/top-p/min-p are
   applied there. This is exact for greedy and for penalties (which can only lower a
   logit), and a very close approximation for top-p with a long tail.

@@ -96,8 +96,10 @@ struct Scratch {
     shared_gate: ActId,
     split_out: ActId,
     score_stride: usize,
-    #[allow(dead_code)]
-    n_chunks_max: usize,
+    /// number of queries scored per tile (scores buffer = q_tile * score_stride)
+    q_tile: usize,
+    /// level-0 top-k output capacity per query (n_chunks0 * group_budget)
+    cand_cap: usize,
 }
 
 /// Cheap availability probe (used by tests to skip gracefully).
@@ -121,6 +123,8 @@ pub struct CudaBackend {
     tc: usize,   // bf16 size
     last_kvlen_max: usize,
     last_n: usize,
+    /// complete compressed groups per token (host copy, used to size the top-k)
+    last_complete: Vec<u32>,
 }
 
 impl CudaBackend {
@@ -198,11 +202,22 @@ impl CudaBackend {
             tc: 2,
             last_kvlen_max: 0,
             last_n: 0,
+            last_complete: Vec::new(),
         })
     }
 
     pub fn device(&self) -> &Device {
         &self.dev
+    }
+
+    /// Largest number of complete compressed groups among queries `[q0, q0+tile)`.
+    fn backend_complete_groups(&self, _h: CacheHandle, q0: usize, tile: usize) -> usize {
+        let end = (q0 + tile).min(self.last_complete.len());
+        self.last_complete[q0.min(self.last_complete.len())..end]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0) as usize
     }
 
     fn ensure_scratch(&mut self, n: usize) {
@@ -275,6 +290,7 @@ impl CudaBackend {
             counts[s] += 1;
             acc += 1;
         }
+        self.last_complete = complete.clone();
         let (meta_seq, meta_pos, meta_slot, meta_kvlen, meta_complete, seq_offsets, counts_ptr) = {
             let c = self.cache(h);
             (c.meta_seq, c.meta_pos, c.meta_slot, c.meta_kvlen, c.meta_complete, c.seq_offsets, c.counts)
@@ -368,12 +384,15 @@ impl Backend for CudaBackend {
         let nmax = dims.nmax.max(1);
         let half = dims.rotary_dim / 2;
         let gbudget = dims.indexer_group_budget().max(1);
-        // The selection window is capped at 8192 compressed groups (= 32k tokens
-        // with gs=4), which is the practical serving limit of this engine. A larger
-        // --max-seq-len is rejected in `set_token_meta`.
-        let score_stride = dims.indexer_groups_max.clamp(1, 8192);
-        let n_chunks_max = score_stride.div_ceil(4096).max(1);
-        let cand_len = nmax * n_chunks_max * gbudget;
+        // Groups the indexer has to score for the longest supported context.
+        let score_stride = dims.indexer_groups_max.max(1);
+        // Query tiling keeps the score buffer bounded (~256 MiB) for very long
+        // contexts while still batching many queries per launch for short ones.
+        const SCORE_BUDGET_BYTES: usize = 256 << 20;
+        let q_tile = (SCORE_BUDGET_BYTES / (score_stride * 4).max(1)).clamp(1, nmax);
+        let n_chunks0 = score_stride.div_ceil(4096).max(1);
+        let cand_cap = n_chunks0 * gbudget;
+        let cand_cap = cand_cap.max(gbudget);
         let ne = dims.num_experts.max(1);
         let topk = dims.top_k.max(1);
         let assignments = nmax * topk;
@@ -381,11 +400,11 @@ impl Backend for CudaBackend {
         let sin = self.alloc_f32(nmax * half + 8);
         let inv_freq = self.alloc_f32(half.max(1));
         self.upload_f32(inv_freq, &dims.inv_freq);
-        let scores = self.alloc_f32(nmax * score_stride);
-        let cand_vals = self.alloc_f32(cand_len);
-        let cand_idx = self.alloc_u32(cand_len);
-        let cand_vals2 = self.alloc_f32(cand_len);
-        let cand_idx2 = self.alloc_u32(cand_len);
+        let scores = self.alloc_f32(q_tile * score_stride);
+        let cand_vals = self.alloc_f32(cand_cap);
+        let cand_idx = self.alloc_u32(cand_cap);
+        let cand_vals2 = self.alloc_f32(cand_cap);
+        let cand_idx2 = self.alloc_u32(cand_cap);
         let moe_offsets = self.alloc_u32(ne + 1);
         let moe_cursor = self.alloc_u32(ne);
         let moe_sorted_tok = self.alloc_u32(assignments);
@@ -414,7 +433,8 @@ impl Backend for CudaBackend {
             shared_gate,
             split_out,
             score_stride,
-            n_chunks_max,
+            q_tile,
+            cand_cap,
         });
     }
 
@@ -654,15 +674,22 @@ impl Backend for CudaBackend {
                 }
             }
         }
-        // update the block table for the sequence
-        let tb: Vec<u32> = self.cache(h).seqs[slot].blocks.clone();
+        // update only the *new* block-table entries (this is called once per page,
+        // so uploading the whole row would waste a lot of PCIe for long contexts)
         let max_blocks = self.cache(h).layout.max_seq_len.div_ceil(block_size).max(1);
-        let mut row = vec![0u32; max_blocks];
-        for (i, b) in tb.iter().enumerate().take(max_blocks) {
-            row[i] = *b;
-        }
         let bt = self.cache(h).block_table;
-        let _ = self.dev.upload_at(bt, slot * max_blocks * 4, bytemuck::cast_slice(&row));
+        let first_new = {
+            let c = self.cache(h);
+            c.seqs[slot].blocks.len() - new_blocks.len()
+        };
+        for (k, b) in new_blocks.iter().enumerate() {
+            let idx = first_new + k;
+            if idx >= max_blocks {
+                break;
+            }
+            let off = (slot * max_blocks + idx) * 4;
+            let _ = self.dev.upload_at(bt, off, bytemuck::cast_slice(std::slice::from_ref(b)));
+        }
     }
 
     fn cache_release(&mut self, h: CacheHandle, slot: usize) {
@@ -1211,101 +1238,116 @@ impl Backend for CudaBackend {
             let c = self.cache(h);
             (c.meta_complete, c.meta_seq, c.meta_pos, c.block_table)
         };
+        let max_blocks = layout.max_seq_len.div_ceil(layout.block_size).max(1);
         let gbudget = dims.indexer_group_budget().max(1);
+        let gs = layout.indexer_compress_ratio.max(1);
         let sc = self.sc();
-        let score_stride = sc.score_stride;
-        let n_chunks = score_stride.div_ceil(4096);
-        let (scores, cand_vals, cand_idx, cand_vals2, cand_idx2) = (
-            self.ptr(sc.scores),
-            self.ptr(sc.cand_vals),
-            self.ptr(sc.cand_idx),
-            self.ptr(sc.cand_vals2),
-            self.ptr(sc.cand_idx2),
-        );
-        let _ = self.launch(
-            "k_indexer_scores",
-            (n as u32, 1, 1),
-            (256, 1, 1),
-            0,
-            &[
-                Arg::Ptr(self.ptr(q_idx)),
-                Arg::Ptr(comp),
-                Arg::Ptr(meta_complete),
-                Arg::I32(dims.indexer_n_heads as i32),
-                Arg::I32(ihd as i32),
-                Arg::I32(n as i32),
-                Arg::Ptr(scores),
-                Arg::I32(score_stride as i32),
-            ],
-        );
-        // level 0: one block per (token, chunk of 4096) -> top-gbudget per chunk
-        for c in 0..n_chunks {
-            let start = c * 4096;
-            let len = (score_stride - start).min(4096);
-            let pad = len.next_power_of_two().max(2);
-            let smem = pad * 8;
+        let (score_stride, q_tile) = (sc.score_stride, sc.q_tile);
+        let n_chunks0 = score_stride.div_ceil(4096).max(1);
+        let _ = sc.cand_cap;
+        let scores = self.ptr(sc.scores);
+        let q_idx_p = self.ptr(q_idx);
+        let idx_out_p = self.ptr(idx_out);
+        // Per-tile candidate buffers; expand reads them right after each tile.
+        let (cand_vals, cand_idx) = (self.ptr(sc.cand_vals), self.ptr(sc.cand_idx));
+        let (cand_vals2, cand_idx2) = (self.ptr(sc.cand_vals2), self.ptr(sc.cand_idx2));
+        let mut q0 = 0usize;
+        while q0 < n {
+            let tile = (n - q0).min(q_tile);
+            // The largest group count among this tile's queries.
+            let complete = self.backend_complete_groups(h, q0, tile);
+            let g_count = complete.max(1);
+            let n_chunks = g_count.div_ceil(4096).max(1);
+            let _ = n_chunks0;
             let _ = self.launch(
-                "k_topk_chunk",
-                (n as u32, 1, 1),
-                (1024, 1, 1),
-                smem,
+                "k_indexer_scores",
+                (tile as u32, n_chunks as u32, 1),
+                (256, 1, 1),
+                0,
                 &[
+                    Arg::Ptr(q_idx_p + (q0 * dims.indexer_n_heads * ihd * 2) as u64),
+                    Arg::Ptr(comp),
+                    Arg::Ptr(meta_complete + (q0 * 4) as u64),
+                    Arg::I32(dims.indexer_n_heads as i32),
+                    Arg::I32(ihd as i32),
+                    Arg::I32(tile as i32),
+                    Arg::I32(g_count as i32),
                     Arg::Ptr(scores),
                     Arg::I32(score_stride as i32),
-                    Arg::I32(start as i32),
-                    Arg::I32(len as i32),
-                    Arg::I32(gbudget as i32),
-                    Arg::I32(n_chunks as i32),
-                    Arg::Ptr(cand_vals),
-                    Arg::Ptr(cand_idx),
                 ],
             );
-        }
-        // level 1 (optional): merge n_chunks*gbudget candidates into gbudget
-        let (sel_vals, sel_idx) = if n_chunks > 1 {
-            let _total = n_chunks * gbudget;
-            let pad = (n_chunks * gbudget).next_power_of_two().max(2);
+            // Level 0: top-gbudget per 4096-group chunk (one grid.y block per chunk).
+            {
+                let len = g_count.min(4096);
+                let pad = len.next_power_of_two().max(2);
+                let _ = self.launch(
+                    "k_topk_chunk",
+                    (tile as u32, n_chunks as u32, 1),
+                    (1024, 1, 1),
+                    pad * 8,
+                    &[
+                        Arg::Ptr(scores),
+                        Arg::I32(score_stride as i32),
+                        Arg::I32(g_count as i32),
+                        Arg::I32(gbudget as i32),
+                        Arg::I32(n_chunks as i32),
+                        Arg::Ptr(cand_vals),
+                        Arg::Ptr(cand_idx),
+                    ],
+                );
+            }
+            // Merge levels until a single chunk of gbudget candidates remains.
+            let (mut src_v, mut src_i) = (cand_vals, cand_idx);
+            let (mut dst_v, mut dst_i) = (cand_vals2, cand_idx2);
+            let mut total = n_chunks * gbudget;
+            let mut levels = 0;
+            while total > gbudget && levels < 12 {
+                let n_ch = total.div_ceil(4096).max(1);
+                let len = total.min(4096);
+                let pad = len.next_power_of_two().max(2);
+                let _ = self.launch(
+                    "k_topk_chunk",
+                    (tile as u32, n_ch as u32, 1),
+                    (1024, 1, 1),
+                    pad * 8,
+                    &[
+                        Arg::Ptr(src_v),
+                        Arg::I32(total as i32),
+                        Arg::I32(total as i32),
+                        Arg::I32(gbudget as i32),
+                        Arg::I32(n_ch as i32),
+                        Arg::Ptr(dst_v),
+                        Arg::Ptr(dst_i),
+                    ],
+                );
+                std::mem::swap(&mut src_v, &mut dst_v);
+                std::mem::swap(&mut src_i, &mut dst_i);
+                total = n_ch * gbudget;
+                levels += 1;
+            }
             let _ = self.launch(
-                "k_topk_chunk",
-                (n as u32, 1, 1),
-                (1024, 1, 1),
-                pad * 8,
+                "k_indexer_expand",
+                (tile as u32, 1, 1),
+                (256, 1, 1),
+                0,
                 &[
-                    Arg::Ptr(cand_vals),
-                    Arg::I32((n_chunks * gbudget) as i32),
-                    Arg::I32(0),
-                    Arg::I32((n_chunks * gbudget) as i32),
+                    Arg::Ptr(src_v),
+                    Arg::Ptr(src_i),
                     Arg::I32(gbudget as i32),
-                    Arg::I32(1),
-                    Arg::Ptr(cand_vals2),
-                    Arg::Ptr(cand_idx2),
+                    Arg::Ptr(meta_seq),
+                    Arg::Ptr(meta_pos),
+                    Arg::Ptr(meta_complete),
+                    Arg::I32(gs as i32),
+                    Arg::I32(layout.block_size as i32),
+                    Arg::I32(max_blocks as i32),
+                    Arg::Ptr(bt),
+                    Arg::I32(nsets as i32),
+                    Arg::Ptr(idx_out_p),
+                    Arg::I32(q0 as i32),
                 ],
             );
-            (cand_vals2, cand_idx2)
-        } else {
-            (cand_vals, cand_idx)
-        };
-        let max_blocks = layout.max_seq_len.div_ceil(layout.block_size).max(1);
-        let _ = self.launch(
-            "k_indexer_expand",
-            (n as u32, 1, 1),
-            (256, 1, 1),
-            0,
-            &[
-                Arg::Ptr(sel_vals),
-                Arg::Ptr(sel_idx),
-                Arg::I32(gbudget as i32),
-                Arg::Ptr(meta_seq),
-                Arg::Ptr(meta_pos),
-                Arg::Ptr(meta_complete),
-                Arg::I32(layout.indexer_compress_ratio as i32),
-                Arg::I32(layout.block_size as i32),
-                Arg::I32(max_blocks as i32),
-                Arg::Ptr(bt),
-                Arg::I32(nsets as i32),
-                Arg::Ptr(self.ptr(idx_out)),
-            ],
-        );
+            q0 += tile;
+        }
     }
 
     fn attention(&mut self, h: CacheHandle, layer: usize, q: ActId, out: ActId, indices: ActId, use_index: bool, nsets: usize, n: usize) {

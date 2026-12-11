@@ -72,6 +72,26 @@ curl localhost:8000/v1/models
 curl localhost:8000/metrics | grep -E 'decode_tps|generated_tokens'
 ```
 
+## Long context (1 M in / 128 K out)
+
+```bash
+./target/release/octallm serve --model <dir> --device cuda --quant q4 --ple-quant q4 \
+  --ple-device device --max-num-seqs 1 --max-batch-tokens 8192 --max-prefill-chunk 4096 \
+  --max-seq-len 1131072 --num-blocks 72000
+```
+
+Expect (Q4, one request): prefill of 1 M tokens ≈ 4–8 min (compute-bound), decode at
+1.1 M context ≈ 350–500 tok/s, i.e. a full 128 K-token answer in ≈ 10–15 min total.
+Memory: ~53 GB. Two such requests fit (~79 GB); three do not. Details and the sizing
+formulas are in [CAPACITY.md](CAPACITY.md).
+
+Verify the long-context path on the tiny model first (it exercises selection with a
+40-token prompt, which is already beyond the tiny dense limit):
+
+```bash
+cargo test -p octallm-engine --release --test tiny_ref tiny_model_matches_long_context_selection -- --nocapture
+```
+
 ## If something goes wrong
 
 | Symptom | Likely cause / fix |

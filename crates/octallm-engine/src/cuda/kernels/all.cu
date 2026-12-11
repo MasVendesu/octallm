@@ -803,16 +803,21 @@ extern "C" __global__ void k_indexer_pool(const bf16* raw_k, const float* cos, c
     tail_len[seq] = tl;
 }
 
-// Indexer scores: score[t, g] = sum_h relu(dot(q_h, comp_g)) / sqrt(ihd), masked to
-// -inf for groups that are not complete at this token's position. One thread per
-// (token, group) keeps it a single pass with no block synchronisation.
-extern "C" __global__ void k_indexer_scores(const bf16* q_idx, const bf16* comp, const u32* complete_groups,
-                                            int nh, int ihd, int n, float* scores, int score_stride) {
+// Indexer scores (tiled): grid = (queries_in_tile, group_chunks). Each block scores
+// up to 4096 compressed groups for `q_tile` queries, one thread per group.
+// score[t, g] = sum_h relu(dot(q_h, comp_g)) / sqrt(ihd); groups that are not
+// complete at this token's position are -inf.
+extern "C" __global__ void k_indexer_scores(const bf16* q_idx, const bf16* comp,
+                                            const u32* complete_groups, int nh, int ihd, int q_tile,
+                                            int g_count, float* scores, int score_stride) {
     int t = blockIdx.x;
-    if (t >= n) return;
+    int chunk = blockIdx.y;
+    if (t >= q_tile) return;
+    int start = chunk * 4096;
+    int end = min(start + 4096, g_count);
     int cg = (int)complete_groups[t];
     float inv = rsqrtf((float)ihd);
-    for (int g = threadIdx.x; g < score_stride; g += blockDim.x) {
+    for (int g = start + threadIdx.x; g < end; g += blockDim.x) {
         if (g >= cg) {
             scores[(size_t)t * score_stride + g] = -1e30f;
             continue;
@@ -854,21 +859,24 @@ __device__ __forceinline__ void bitonic_sort_desc(float* vals, u32* idx, int n) 
     }
 }
 
-// Top-k of a chunk of scores; writes `k` best (score, group) pairs to `out_vals/out_idx`.
-extern "C" __global__ void k_topk_chunk(const float* scores, int score_stride, int chunk_start,
-                                        int chunk_len, int k, int n_chunks, float* out_vals, u32* out_idx) {
+// Top-k of a chunk of scores. grid = (queries_in_tile, n_chunks); each block sorts
+// one 4096-element chunk of the score row in shared memory and writes its best `k`.
+extern "C" __global__ void k_topk_chunk(const float* scores, int score_stride, int total_len, int k,
+                                        int n_chunks, float* out_vals, u32* out_idx) {
     extern __shared__ float smem[];
-    int pad = 1;
-    while (pad < chunk_len) pad <<= 1;
-    if (pad > 4096) return;
-    float* vals = smem;
-    u32* idx = (u32*)(smem + pad);
     int chunk = blockIdx.y;
     int token = blockIdx.x;
+    int start = chunk * 4096;
+    int chunk_len = min(4096, total_len - start);
+    if (chunk_len <= 0) return;
+    int pad = 1;
+    while (pad < chunk_len) pad <<= 1;
+    float* vals = smem;
+    u32* idx = (u32*)(smem + pad);
     for (int i = threadIdx.x; i < pad; i += blockDim.x) {
         if (i < chunk_len) {
-            vals[i] = scores[(size_t)token * score_stride + chunk_start + i];
-            idx[i] = chunk_start + i;
+            vals[i] = scores[(size_t)token * score_stride + start + i];
+            idx[i] = start + i;
         } else {
             vals[i] = -1e30f;
             idx[i] = 0xFFFFFFFFu;
@@ -887,11 +895,12 @@ extern "C" __global__ void k_indexer_expand(const float* sel_vals, const u32* se
                                             const u32* seq_of_token, const u32* pos,
                                             const u32* complete_groups, int gs, int block_size,
                                             int max_blocks, const u32* block_table, int nsets,
-                                            u32* out_slots) {
+                                            u32* out_slots, int q_off) {
     int t = blockIdx.x;
     if (blockIdx.y != 0) return;
+    int gt = t + q_off;
     int w = 0;
-    u32 seq = seq_of_token[t];
+    u32 seq = seq_of_token[gt];
     const u32* bt = block_table + (size_t)seq * max_blocks;
     for (int s = 0; s < k; s++) {
         float v = sel_vals[(size_t)t * k + s];
@@ -901,19 +910,19 @@ extern "C" __global__ void k_indexer_expand(const float* sel_vals, const u32* se
             int p = (int)g * gs + j;
             int block = (int)bt[p / block_size];
             u32 slot = (u32)block * (u32)block_size + (u32)(p % block_size);
-            if (w < nsets) out_slots[(size_t)t * nsets + w] = slot;
+            if (w < nsets) out_slots[(size_t)gt * nsets + w] = slot;
             w++;
         }
     }
-    int cg = (int)complete_groups[t];
-    int p = (int)pos[t];
+    int cg = (int)complete_groups[gt];
+    int p = (int)pos[gt];
     for (int tt = cg * gs; tt <= p; tt++) {
         int block = (int)bt[tt / block_size];
         u32 slot = (u32)block * (u32)block_size + (u32)(tt % block_size);
-        if (w < nsets) out_slots[(size_t)t * nsets + w] = slot;
+        if (w < nsets) out_slots[(size_t)gt * nsets + w] = slot;
         w++;
     }
-    for (; w < nsets; w++) out_slots[(size_t)t * nsets + w] = 0xFFFFFFFFu;
+    for (; w < nsets; w++) out_slots[(size_t)gt * nsets + w] = 0xFFFFFFFFu;
 }
 
 // Decode/prefill attention over the paged KV cache.
