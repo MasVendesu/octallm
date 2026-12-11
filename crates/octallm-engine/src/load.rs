@@ -341,7 +341,9 @@ pub fn load_model(opts: &ModelLoadOptions) -> Result<(Model, TextGeometry)> {
                     .map(|m| m.len() as u64)
                     .unwrap_or(0);
                 let reserve: u64 = 4 << 30; // activations + KV headroom
-                if free > need + reserve {
+                // Device-resident PLE needs the quantized cache; without it the
+                // table would have to be quantized on the fly (40 GB of shards).
+                if need > 0 && free > need + reserve {
                     tracing::info!(
                         "ple-device auto: {:.1} GiB free, table needs {:.1} GiB -> device",
                         free as f64 / (1u64 << 30) as f64,
