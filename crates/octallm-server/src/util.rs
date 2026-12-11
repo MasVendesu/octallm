@@ -88,6 +88,8 @@ pub fn load_engine_parts(spec: &LoadSpec<'_>) -> Result<EngineParts> {
         kv_block_size: 16,
         num_blocks: spec.num_blocks,
         kv_i8,
+        disable_tc: std::env::var("OCTALLM_DISABLE_TC").is_ok(),
+        tc_min_tokens: 64,
         verbose: spec.verbose,
     };
     let (model, geom) = octallm_engine::load_model(&ModelLoadOptions { load, device, ple_device })?;
