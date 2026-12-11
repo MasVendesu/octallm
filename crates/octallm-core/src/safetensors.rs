@@ -256,20 +256,39 @@ impl SafetensorsSet {
     /// Decodes a tensor into f32. Only used for 1-D parameters and small tensors;
     /// large matrices are streamed as raw bytes into the quantizer.
     pub fn to_f32(&self, name: &str) -> Result<Vec<f32>> {
+        use rayon::prelude::*;
         let info = self.info(name)?;
         let bytes = self.bytes(name)?;
         let n = info.numel();
-        let mut out = Vec::with_capacity(n);
+        let mut out = vec![0f32; n];
         match info.dtype {
-            StDtype::F32 => out.extend_from_slice(bytemuck::cast_slice(bytes)),
+            StDtype::F32 => {
+                out.copy_from_slice(bytemuck::cast_slice(bytes));
+            }
             StDtype::BF16 => {
-                out.extend(bytemuck::cast_slice::<u8, u16>(bytes).iter().map(|&b| bf16_to_f32(b)))
+                let src = bytemuck::cast_slice::<u8, u16>(bytes);
+                out.par_iter_mut()
+                    .zip(src.par_iter())
+                    .for_each(|(d, &b)| *d = bf16_to_f32(b));
             }
             StDtype::F16 => {
-                out.extend(bytemuck::cast_slice::<u8, u16>(bytes).iter().map(|&b| f16_to_f32(b)))
+                let src = bytemuck::cast_slice::<u8, u16>(bytes);
+                out.par_iter_mut()
+                    .zip(src.par_iter())
+                    .for_each(|(d, &b)| *d = f16_to_f32(b));
             }
-            StDtype::I64 => out.extend(bytemuck::cast_slice::<u8, i64>(bytes).iter().map(|&v| v as f32)),
-            StDtype::I32 => out.extend(bytemuck::cast_slice::<u8, i32>(bytes).iter().map(|&v| v as f32)),
+            StDtype::I64 => {
+                let src = bytemuck::cast_slice::<u8, i64>(bytes);
+                out.par_iter_mut()
+                    .zip(src.par_iter())
+                    .for_each(|(d, &v)| *d = v as f32);
+            }
+            StDtype::I32 => {
+                let src = bytemuck::cast_slice::<u8, i32>(bytes);
+                out.par_iter_mut()
+                    .zip(src.par_iter())
+                    .for_each(|(d, &v)| *d = v as f32);
+            }
             other => bail!("to_f32: unsupported dtype {other:?} for {name}"),
         }
         Ok(out)

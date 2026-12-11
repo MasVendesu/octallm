@@ -195,7 +195,11 @@ pub fn dequant_row_range(
 }
 
 /// Quantize an f32 matrix `(out, in)` into the requested format. Returns the blob.
+///
+/// The per-row work is embarrassingly parallel; group-wise quantization keeps each
+/// row independent, so this uses rayon (the checkpoint pass is the startup cost).
 pub fn quantize_from_f32(q: Quant, src: &[f32], out: usize, r#in: usize) -> Vec<u8> {
+    use rayon::prelude::*;
     match q {
         Quant::F32 => {
             let mut dst = vec![0u8; out * r#in * 4];
@@ -217,24 +221,28 @@ pub fn quantize_from_f32(q: Quant, src: &[f32], out: usize, r#in: usize) -> Vec<
             let data_len = out * r#in;
             {
                 let (data, scale_bytes) = blob.split_at_mut(data_len);
-                let scales: &mut [u8] = scale_bytes;
-                for r in 0..out {
-                    for g in 0..groups {
-                        let c0 = g * gs;
-                        let c1 = (c0 + gs).min(r#in);
-                        let mut amax = 0f32;
-                        for c in c0..c1 {
-                            amax = amax.max(src[r * r#in + c].abs());
+                let data_u8: &mut [u8] = data;
+                data_u8
+                    .par_chunks_mut(r#in)
+                    .zip(scale_bytes.par_chunks_mut(groups * 2))
+                    .enumerate()
+                    .for_each(|(r, (drow, srow))| {
+                        for g in 0..groups {
+                            let c0 = g * gs;
+                            let c1 = (c0 + gs).min(r#in);
+                            let mut amax = 0f32;
+                            for c in c0..c1 {
+                                amax = amax.max(src[r * r#in + c].abs());
+                            }
+                            let scale = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+                            wr_u16(srow, g, f16::from_f32(scale).to_bits());
+                            let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                            for c in c0..c1 {
+                                let v = (src[r * r#in + c] * inv).round().clamp(-127.0, 127.0);
+                                drow[c] = v as i8 as u8;
+                            }
                         }
-                        let scale = if amax > 0.0 { amax / 127.0 } else { 0.0 };
-                        wr_u16(scales, r * groups + g, f16::from_f32(scale).to_bits());
-                        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-                        for c in c0..c1 {
-                            let v = (src[r * r#in + c] * inv).round().clamp(-127.0, 127.0);
-                            data[r * r#in + c] = v as i8 as u8;
-                        }
-                    }
-                }
+                    });
             }
             blob
         }
@@ -245,30 +253,31 @@ pub fn quantize_from_f32(q: Quant, src: &[f32], out: usize, r#in: usize) -> Vec<
             let data_len = out * row_bytes;
             {
                 let (data, scale_bytes) = blob.split_at_mut(data_len);
-                let scales: &mut [u8] = scale_bytes;
-                for r in 0..out {
-                    for g in 0..groups {
-                        let c0 = g * gs;
-                        let c1 = (c0 + gs).min(r#in);
-                        let mut amax = 0f32;
-                        for c in c0..c1 {
-                            amax = amax.max(src[r * r#in + c].abs());
-                        }
-                        let scale = if amax > 0.0 { amax / 7.0 } else { 0.0 };
-                        wr_u16(scales, r * groups + g, f16::from_f32(scale).to_bits());
-                        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-                        for c in c0..c1 {
-                            let v = (src[r * r#in + c] * inv).round().clamp(-7.0, 7.0) as i32 + 8;
-                            let v = (v & 0xF) as u8;
-                            let byte = r * row_bytes + c / 2;
-                            if c % 2 == 0 {
-                                data[byte] = (data[byte] & 0xF0) | v;
-                            } else {
-                                data[byte] = (data[byte] & 0x0F) | (v << 4);
+                data.par_chunks_mut(row_bytes)
+                    .zip(scale_bytes.par_chunks_mut(groups * 2))
+                    .enumerate()
+                    .for_each(|(r, (drow, srow))| {
+                        for g in 0..groups {
+                            let c0 = g * gs;
+                            let c1 = (c0 + gs).min(r#in);
+                            let mut amax = 0f32;
+                            for c in c0..c1 {
+                                amax = amax.max(src[r * r#in + c].abs());
+                            }
+                            let scale = if amax > 0.0 { amax / 7.0 } else { 0.0 };
+                            wr_u16(srow, g, f16::from_f32(scale).to_bits());
+                            let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                            for c in c0..c1 {
+                                let v = (src[r * r#in + c] * inv).round().clamp(-7.0, 7.0) as i32 + 8;
+                                let v = (v & 0xF) as u8;
+                                if c % 2 == 0 {
+                                    drow[c / 2] = (drow[c / 2] & 0xF0) | v;
+                                } else {
+                                    drow[c / 2] = (drow[c / 2] & 0x0F) | (v << 4);
+                                }
                             }
                         }
-                    }
-                }
+                    });
             }
             blob
         }

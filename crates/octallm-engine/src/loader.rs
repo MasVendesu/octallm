@@ -708,7 +708,11 @@ pub fn quantize_checkpoint(
     let mut names: Vec<&String> = set.names().collect();
     names.sort();
     for (i, name) in names.iter().enumerate() {
-        if name.starts_with("model.visual.") || name.starts_with("mtp.") {
+        if name.starts_with("model.visual.")
+            || name.starts_with("mtp.")
+            || name.contains("ple_embedding.ngram_embedding")
+        {
+            // vision/MTP are unused; the n-gram table goes to `ple.octq` instead
             continue;
         }
         let info = set.info(name)?;
