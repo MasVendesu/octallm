@@ -28,6 +28,8 @@ fn engine(num_seqs: usize, batch_tokens: usize) -> (Engine, octallm_core::config
         kv_block_size: 16,
         num_blocks: 128,
         kv_i8: false,
+        disable_tc: false,
+        tc_min_tokens: 64,
         verbose: false,
     };
     let (model, geom) = load_model(&o).expect("load");
@@ -148,6 +150,8 @@ fn large_prefill_chunk_allocates() {
             kv_block_size: 16,
             num_blocks: 256,
             kv_i8: false,
+        disable_tc: false,
+        tc_min_tokens: 64,
             verbose: false,
         };
         let (mut m, geom) = load_model(&o).expect("load");

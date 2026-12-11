@@ -232,8 +232,8 @@ pub struct ModelArgs {
     /// Weight quantization: q4, q8, bf16, f32, q4g64, q8g64.
     #[arg(long, default_value = "q4")]
     pub quant: String,
-    /// Where the n-gram (PLE) table lives: host or device.
-    #[arg(long, default_value = "host")]
+    /// Where the n-gram (PLE) table lives: auto, host or device.
+    #[arg(long, default_value = "auto")]
     pub ple_device: String,
     /// KV-cache / indexer-key precision: bf16 or int8. int8 halves long-context
     /// KV traffic and memory (≈0.2% per-element error).

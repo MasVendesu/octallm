@@ -51,6 +51,7 @@ struct Cache {
 
 pub struct CpuBackend {
     dims: ModelDims,
+    mem_used: u64,
     tensors: Vec<Option<Tensor>>,
     weights: Vec<Option<Weight>>,
     caches: Vec<Option<Cache>>,
@@ -104,6 +105,7 @@ impl CpuBackend {
                 indexer_budget: 0,
                 indexer_groups_max: 8194,
             },
+            mem_used: 0,
             tensors: Vec::new(),
             weights: Vec::new(),
             caches: Vec::new(),

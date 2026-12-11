@@ -381,6 +381,148 @@ GEN_GEMV(k_gemv_bf16w_f32out, 0, 1)
 GEN_GEMV(k_gemv_f32w_f32out, 1, 1)
 
 // ===========================================================================
+// Tensor-core prefill GEMM (bf16 mma.sync m16n8k16)
+// ===========================================================================
+//
+// Prefill is compute-bound: with plain CUDA-core FMAs the int4 dequantise + FMA
+// path runs at ~15 TFLOPS effective, while the same work on the (bf16) tensor
+// cores is several times faster. This kernel keeps the quantized weights as the
+// "stationary" operand: for every K-chunk each block dequantises a `BN x BK`
+// weight tile into shared memory once and reuses it for `BM` tokens.
+//
+// Block tile  BM(128 tokens) x BN(64 rows), K-chunk 64, 256 threads (8 warps),
+// warp tile 32 tokens x 32 rows => 32 fp32 accumulators per lane.
+
+__device__ __forceinline__ unsigned pack2(bf16 lo, bf16 hi) {
+    return (unsigned)lo | ((unsigned)hi << 16);
+}
+
+__device__ __forceinline__ void mma_m16n8k16(float& d0, float& d1, float& d2, float& d3,
+                                             unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                             unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+#define TC_BM 128
+#define TC_BN 64
+#define TC_BK 64
+#define TC_PAD 8
+
+template <int QT>
+__device__ __forceinline__ void gemm_tc_body(const unsigned char* W, const bf16* x, bf16* out,
+                                             int rows, int cols, int n, int gs, int row_data,
+                                             int groups) {
+    __shared__ bf16 sW[TC_BN][TC_BK + TC_PAD];
+    __shared__ bf16 sX[TC_BM][TC_BK + TC_PAD];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wm = warp >> 1;   // 0..3 -> 32 tokens each
+    const int wn = warp & 1;    // 0..1  -> 32 rows each
+    const int g = lane >> 2;    // group id 0..7
+    const int t = lane & 3;     // thread in group 0..3
+    const int r0 = blockIdx.x * TC_BN;
+    const int n0 = blockIdx.y * TC_BM;
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int m = 0; m < 2; m++)
+#pragma unroll
+        for (int ns = 0; ns < 4; ns++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) acc[m][ns][e] = 0.0f;
+
+    const bf16* scales = nullptr;
+    if (QT == 4 || QT == 8) scales = (const bf16*)(W + (size_t)rows * row_data);
+
+    for (int kc = 0; kc < cols; kc += TC_BK) {
+        // ---- weights: TC_BN rows x TC_BK cols ----
+        for (int idx = tid; idx < TC_BN * TC_BK; idx += blockDim.x) {
+            int rr = idx / TC_BK;
+            int kk = idx - rr * TC_BK;
+            int row = r0 + rr;
+            int col = kc + kk;
+            bf16 v = 0;
+            if (row < rows && col < cols) {
+                const unsigned char* wrow = W + (size_t)row * row_data;
+                const bf16* srow = (QT == 4 || QT == 8) ? scales + (size_t)row * groups : nullptr;
+                v = f2b(dq_t<QT>(wrow, srow, gs, col));
+            }
+            sW[rr][kk] = v;
+        }
+        // ---- activations: TC_BM tokens x TC_BK cols ----
+        for (int idx = tid; idx < TC_BM * TC_BK; idx += blockDim.x) {
+            int tt = idx / TC_BK;
+            int kk = idx - tt * TC_BK;
+            int tok = n0 + tt;
+            int col = kc + kk;
+            sX[tt][kk] = (tok < n && col < cols) ? x[(size_t)tok * cols + col] : (bf16)0;
+        }
+        __syncthreads();
+
+        const int tok_base = wm * 32;
+        const int row_base = wn * 32;
+#pragma unroll
+        for (int kk = 0; kk < TC_BK; kk += 16) {
+            // A fragments (16 tokens x 16 k) for the two M sub-tiles
+            unsigned a[2][4];
+#pragma unroll
+            for (int m = 0; m < 2; m++) {
+                int tr = tok_base + m * 16;
+                a[m][0] = pack2(sX[tr + g][kk + 2 * t], sX[tr + g][kk + 2 * t + 1]);
+                a[m][1] = pack2(sX[tr + g + 8][kk + 2 * t], sX[tr + g + 8][kk + 2 * t + 1]);
+                a[m][2] = pack2(sX[tr + g][kk + 2 * t + 8], sX[tr + g][kk + 2 * t + 9]);
+                a[m][3] = pack2(sX[tr + g + 8][kk + 2 * t + 8], sX[tr + g + 8][kk + 2 * t + 9]);
+            }
+            // B fragments (16 k x 8 rows) for the four N sub-tiles
+            unsigned b[4][2];
+#pragma unroll
+            for (int ns = 0; ns < 4; ns++) {
+                int rr = row_base + ns * 8 + g;
+                b[ns][0] = pack2(sW[rr][kk + 2 * t], sW[rr][kk + 2 * t + 1]);
+                b[ns][1] = pack2(sW[rr][kk + 2 * t + 8], sW[rr][kk + 2 * t + 9]);
+            }
+#pragma unroll
+            for (int m = 0; m < 2; m++)
+#pragma unroll
+                for (int ns = 0; ns < 4; ns++)
+                    mma_m16n8k16(acc[m][ns][0], acc[m][ns][1], acc[m][ns][2], acc[m][ns][3],
+                                 a[m][0], a[m][1], a[m][2], a[m][3], b[ns][0], b[ns][1]);
+        }
+        __syncthreads();
+    }
+
+    // ---- epilogue ----
+#pragma unroll
+    for (int m = 0; m < 2; m++) {
+#pragma unroll
+        for (int ns = 0; ns < 4; ns++) {
+            int tok_a = n0 + wm * 32 + m * 16 + g;
+            int tok_b = tok_a + 8;
+            int row = r0 + wn * 32 + ns * 8 + 2 * t;
+            if (tok_a < n && row < rows) out[(size_t)tok_a * rows + row] = f2b(acc[m][ns][0]);
+            if (tok_a < n && row + 1 < rows) out[(size_t)tok_a * rows + row + 1] = f2b(acc[m][ns][1]);
+            if (tok_b < n && row < rows) out[(size_t)tok_b * rows + row] = f2b(acc[m][ns][2]);
+            if (tok_b < n && row + 1 < rows) out[(size_t)tok_b * rows + row + 1] = f2b(acc[m][ns][3]);
+        }
+    }
+}
+
+#define GEN_GEMM_TC(NAME, QT)                                                                     \
+    extern "C" __global__ void NAME(const unsigned char* W, const bf16* x, bf16* out, int rows,   \
+                                    int cols, int n, int gs, int row_data, int groups) {          \
+        gemm_tc_body<QT>(W, x, out, rows, cols, n, gs, row_data, groups);                         \
+    }
+GEN_GEMM_TC(k_gemm_tc_q4, 4)
+GEN_GEMM_TC(k_gemm_tc_q8, 8)
+GEN_GEMM_TC(k_gemm_tc_bf16, 0)
+
+// ===========================================================================
 // Hyper-connections
 // ===========================================================================
 

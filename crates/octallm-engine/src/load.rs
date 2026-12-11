@@ -50,17 +50,20 @@ impl std::str::FromStr for Device {
 /// Where the (10-40 GiB) n-gram table lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PleDevice {
-    /// memory-mapped on the host, sparse gathers pushed per step (works with 24 GB GPUs)
+    /// memory-mapped on the host, sparse gathers pushed per step (works with <=32 GB GPUs)
     Host,
     /// resident in device memory (best TPS; needs the quantized cache, 96 GB GPUs)
     Device,
+    /// pick automatically from the free VRAM once the other weights are loaded
+    Auto,
 }
 
 impl std::str::FromStr for PleDevice {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
         Ok(match s {
-            "host" | "cpu" | "auto" => PleDevice::Host,
+            "auto" => PleDevice::Auto,
+            "host" | "cpu" => PleDevice::Host,
             "device" | "cuda" | "gpu" => PleDevice::Device,
             other => bail!("unknown ple device {other} (use host or device)"),
         })
@@ -79,7 +82,7 @@ impl Default for ModelLoadOptions {
         ModelLoadOptions {
             load: LoadOptions::default(),
             device: Device::Cpu,
-            ple_device: PleDevice::Host,
+            ple_device: PleDevice::Auto,
         }
     }
 }
@@ -181,6 +184,36 @@ pub fn cache_dir(model_dir: &Path) -> PathBuf {
     model_dir.join("octallm-cache")
 }
 
+/// Sizes the KV page pool from whatever VRAM is free after the weights are loaded.
+///
+/// `--num-blocks 0` (the default) means "use the card": reserve ~1.5 GiB for
+/// activations/scratch, then fill up to 96 % of the remaining budget with pages.
+pub fn auto_num_blocks(layout: &CacheLayout, backend: &dyn Backend, num_slots: usize) -> usize {
+    const RESERVE: u64 = 1536 << 20;
+    let free = backend.free_memory();
+    let max_blocks = (layout.max_seq_len.div_ceil(layout.block_size) * num_slots).max(1);
+    if free == 0 {
+        // Unknown (CPU backend): keep a conservative default.
+        return 4096.min(max_blocks);
+    }
+    let usable = free.saturating_sub(RESERVE);
+    let usable = (usable as f64 * 0.96) as u64;
+    let kv_row = layout.kv_row_len() as u64;
+    let elem = if layout.kv_i8 { 1 } else { 2 };
+    let per_block = layout.num_indexed() as u64 * layout.block_size as u64 * kv_row * elem * 2
+        + layout.num_indexed() as u64 * layout.block_size as u64 * layout.num_kv_heads as u64 * 4 * 2;
+    let blocks = (usable / per_block.max(1)) as usize;
+    let blocks = blocks.clamp(64, max_blocks);
+    tracing::info!(
+        "kv pool: {:.1} GiB free, {:.0} KiB per page -> {} pages ({} tokens of context)",
+        free as f64 / (1u64 << 30) as f64,
+        per_block as f64 / 1024.0,
+        blocks,
+        blocks * layout.block_size
+    );
+    blocks
+}
+
 pub fn load_model(opts: &ModelLoadOptions) -> Result<(Model, TextGeometry)> {
     let dir = &opts.load.model_dir;
     let loader = Loader::open(dir, opts.load.clone())?;
@@ -215,7 +248,11 @@ pub fn load_model(opts: &ModelLoadOptions) -> Result<(Model, TextGeometry)> {
         Device::Cuda(idx) => {
             #[cfg(feature = "cuda")]
             {
-                Box::new(crate::cuda::CudaBackend::new(idx)?)
+                Box::new(crate::cuda::CudaBackend::new_with(
+                    idx,
+                    !opts.load.disable_tc,
+                    opts.load.tc_min_tokens,
+                )?)
             }
             #[cfg(not(feature = "cuda"))]
             {
@@ -265,7 +302,37 @@ pub fn load_model(opts: &ModelLoadOptions) -> Result<(Model, TextGeometry)> {
             .ple_cache
             .clone()
             .or_else(|| find_ple_cache(dir));
-        match (opts.ple_device, ple_cache) {
+        // Resolve `auto` from the currently free VRAM (the other weights are loaded
+        // by now, so this is the real remaining budget).
+        let ple_device = match opts.ple_device {
+            PleDevice::Auto => {
+                let free = backend.free_memory();
+                let need = ple_cache
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| m.len() as u64)
+                    .unwrap_or(0);
+                let reserve: u64 = 4 << 30; // activations + KV headroom
+                if free > need + reserve {
+                    tracing::info!(
+                        "ple-device auto: {:.1} GiB free, table needs {:.1} GiB -> device",
+                        free as f64 / (1u64 << 30) as f64,
+                        need as f64 / (1u64 << 30) as f64
+                    );
+                    PleDevice::Device
+                } else {
+                    tracing::info!(
+                        "ple-device auto: {:.1} GiB free, table needs {:.1} GiB -> host (mmap)",
+                        free as f64 / (1u64 << 30) as f64,
+                        need as f64 / (1u64 << 30) as f64
+                    );
+                    PleDevice::Host
+                }
+            }
+            other => other,
+        };
+        match (ple_device, ple_cache) {
+            (PleDevice::Auto, _) => unreachable!("auto resolved above"),
             (PleDevice::Device, Some(cache)) => {
                 let meta = crate::loader::OctqMeta::read(&cache)?;
                 let (rows, cols, quant) = match &meta.kind {
@@ -312,6 +379,9 @@ pub fn load_model(opts: &ModelLoadOptions) -> Result<(Model, TextGeometry)> {
 
     let nmax = opts.load.max_batch_tokens;
     let num_slots = opts.load.num_slots;
+    if layout.num_blocks == 0 {
+        layout.num_blocks = auto_num_blocks(&layout, backend.as_ref(), num_slots);
+    }
     let model = Model::new(geom.clone(), backend, dims, weights, ple, ple_weight, nmax, num_slots, layout)?;
     if opts.load.verbose {
         let total = model.backend.device_memory_used();

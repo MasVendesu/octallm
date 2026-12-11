@@ -27,6 +27,15 @@ TPS_single ≈ bandwidth_effective / bytes_per_token
    `10 layers × 16 tokens × 2 kv heads × 256 × 2 bytes × 2 (K+V) = 320 KB`.
    8192 blocks ≈ 131 072 tokens of context ≈ 2.6 GB.
 
+## Prefill and tensor cores
+
+Prefill (many tokens per weight read) is compute-bound and uses a bf16 `mma.sync
+m16n8k16` GEMM (`k_gemm_tc_*`) with shared-memory weight tiles dequantised from
+int4; decode (one token) keeps the bandwidth-optimal GEMV kernels. The switch-over
+is `OCTALLM_TC_MIN_TOKENS` (default 64 tokens). Expect prefill ≈3–4× faster than a
+CUDA-core FMA path: a 20 K-token prompt in ≈2 s, a 1 M-token prompt in ≈2.5 min
+(plus GatedDeltaNet/conv scans).
+
 ## Single-stream latency
 
 At Q4 expect ≈1.0-1.5 ms per decode step (≈600-800 tok/s) on an RTX PRO 6000. Every

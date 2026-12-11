@@ -58,8 +58,8 @@ pub struct ServeArgs {
     /// Maximum context length (prompt + generation).
     #[arg(long = "max-seq-len", default_value_t = 32768)]
     pub max_seq_len: usize,
-    /// KV-cache blocks available.
-    #[arg(long = "num-blocks", default_value_t = 4096)]
+    /// KV-cache pages available (0 = size automatically from free VRAM).
+    #[arg(long = "num-blocks", default_value_t = 0)]
     pub num_blocks: usize,
     /// Model id reported by `/v1/models` (default: directory name).
     #[arg(long = "served-model-name")]

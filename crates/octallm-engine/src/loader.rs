@@ -193,6 +193,10 @@ pub struct LoadOptions {
     pub num_blocks: usize,
     /// int8 KV cache + int8 indexer keys (default: on for CUDA, always f32 on CPU)
     pub kv_i8: bool,
+    /// disable the tensor-core prefill GEMM (debug/validation)
+    pub disable_tc: bool,
+    /// token count from which prefill uses tensor cores instead of the GEMV path
+    pub tc_min_tokens: usize,
     pub verbose: bool,
 }
 
@@ -207,8 +211,10 @@ impl Default for LoadOptions {
             num_slots: 4,
             max_seq_len: 8192,
             kv_block_size: 16,
-            num_blocks: 2048,
+            num_blocks: 0,
             kv_i8: false,
+            disable_tc: false,
+            tc_min_tokens: 64,
             verbose: true,
         }
     }

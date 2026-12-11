@@ -36,6 +36,8 @@ fn make_opts(device: Device, quant: Quant) -> ModelLoadOptions {
         kv_block_size: 16,
         num_blocks: 64,
         kv_i8: false,
+        disable_tc: false,
+        tc_min_tokens: 64,
         verbose: false,
     };
     o
@@ -154,4 +156,44 @@ fn cuda_int8_kv_is_finite() {
     }
     assert!(logits.iter().any(|v| v.is_finite()), "logits are not finite");
     eprintln!("int8 KV: layers finite, argmax = {:?}", &top[..4]);
+}
+
+/// Tensor-core prefill GEMM: compare the TC path (>= tc_min_tokens) against the
+/// bandwidth-optimal GEMV path for the same long prompt. Both use bf16 activations,
+/// so they must agree closely; a fragment-layout bug shows up as a large diff.
+#[test]
+fn cuda_tensor_core_gemm_matches_gemv() {
+    if !root().join("models/tiny/model.safetensors").exists() {
+        eprintln!("skipping: models/tiny missing");
+        return;
+    }
+    if Device::open_probe().is_err() {
+        eprintln!("skipping: no CUDA device available");
+        return;
+    }
+    // 96 tokens: above the TC threshold (64) and above the tiny dense-attention
+    // limit, so the TC GEMM, QSA selection and int8/bf16 KV all run.
+    let ids: Vec<u32> = (0..96u32).map(|i| (40 + i * 17) % 248000).collect();
+    let mut tc_opts = make_opts(Device::Cuda(0), Quant::Bf16);
+    tc_opts.load.tc_min_tokens = 64;
+    let mut gemv_opts = make_opts(Device::Cuda(0), Quant::Bf16);
+    gemv_opts.load.disable_tc = true;
+    let (mut tc, geom) = load_model(&tc_opts).expect("cuda tc load");
+    let (mut gemv, _) = load_model(&gemv_opts).expect("cuda gemv load");
+    let eos = geom.ple_eos_token;
+    let (_tc_layers, tc_logits, tc_top) = run_with_dumps(&mut tc, &ids, eos, 1);
+    let (_gv_layers, gv_logits, gv_top) = run_with_dumps(&mut gemv, &ids, eos, 1);
+    let mut d = 0f32;
+    for (a, b) in tc_logits.iter().zip(gv_logits.iter()) {
+        assert!(a.is_finite() && b.is_finite(), "non-finite logits: {a} vs {b}");
+        d = d.max((a - b).abs());
+    }
+    let scale = gv_logits.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-3);
+    eprintln!(
+        "TC vs GEMV on 96 tokens: max|diff| {d:.4} (logit scale {scale:.4}), argmax {:?} vs {:?}",
+        &tc_top[..4],
+        &gv_top[..4]
+    );
+    assert!(d < 0.15 * scale.max(1.0), "tensor-core GEMM diverges from GEMV: {d}");
+    assert_eq!(tc_top[0], gv_top[0], "argmax differs between TC and GEMV paths");
 }

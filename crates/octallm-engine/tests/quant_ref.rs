@@ -24,6 +24,8 @@ fn opts(model_dir: PathBuf, quant: Quant) -> ModelLoadOptions {
         kv_block_size: 16,
         num_blocks: 64,
         kv_i8: false,
+        disable_tc: false,
+        tc_min_tokens: 64,
         verbose: false,
     };
     o

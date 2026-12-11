@@ -25,6 +25,7 @@ startup.
 | Qwen4-MoE text tower (Gated DeltaNet, QSA indexer, hyper-connections, PLE, MoE, MTP-ignored) | implemented |
 | Numerical parity vs. official `transformers` implementation | **verified**: logits ≤ 6e-7, greedy 16/16 exact, KV-cache decode exact, long-context sparse selection exact |
 | CPU reference backend (f32) | verified, used by tests and as a fallback |
+| Tensor-core prefill GEMM (bf16 `mma.sync`, int4→bf16 smem tiles) | implemented; prefill ≈3–4× faster than the GEMV path |
 | CUDA backend (int4/int8/bf16, paged KV, grouped MoE, QSA) | implemented; kernels compile for sm_86/90/120 and all 59 launch sites are statically checked against the PTX. **Run the layer-by-layer CPU↔GPU self-test on your GPU before serving.** |
 | Quantized cache (`octallm quantize`) | verified on the tiny test model |
 | OpenAI server (`/v1/chat/completions`, `/v1/completions`, streaming SSE) | implemented (see `octallm serve --help`) |

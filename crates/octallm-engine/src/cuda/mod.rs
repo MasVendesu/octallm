@@ -129,6 +129,10 @@ pub struct CudaBackend {
     mem_tensors: u64,
     mem_weights: u64,
     mem_cache: u64,
+    /// tensor-core prefill GEMM enabled (OCTALLM_DISABLE_TC=1 turns it off)
+    tc_enabled: bool,
+    /// minimum token count to switch from the bandwidth-optimal GEMV to the TC GEMM
+    tc_min_tokens: usize,
     last_kvlen_max: usize,
     last_n: usize,
     /// complete compressed groups per token (host copy, used to size the top-k)
@@ -137,6 +141,10 @@ pub struct CudaBackend {
 
 impl CudaBackend {
     pub fn new(index: usize) -> Result<Self> {
+        Self::new_with(index, true, 64)
+    }
+
+    pub fn new_with(index: usize, tc_enabled: bool, tc_min_tokens: usize) -> Result<Self> {
         let dev = Device::open(index)?;
         tracing::info!(
             "cuda:{} {} sm_{}{} {:.1} GiB free",
@@ -211,6 +219,11 @@ impl CudaBackend {
             mem_tensors: 0,
             mem_weights: 0,
             mem_cache: 0,
+            tc_enabled: tc_enabled && std::env::var("OCTALLM_DISABLE_TC").is_err(),
+            tc_min_tokens: std::env::var("OCTALLM_TC_MIN_TOKENS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(tc_min_tokens),
             last_kvlen_max: 0,
             last_n: 0,
             last_complete: Vec::new(),
@@ -229,6 +242,52 @@ impl CudaBackend {
             .copied()
             .max()
             .unwrap_or(0) as usize
+    }
+
+    /// Prefill matmul: tensor cores for many tokens, bandwidth-optimal GEMV for a
+    /// handful (decode).
+    fn matmul_t(&mut self, w: WeightId, x: ActId, out: ActId, n: usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let use_tc = self.tc_enabled && n >= self.tc_min_tokens;
+        if use_tc {
+            let (wp, rows, cols, qt, gs, row_data, groups) = {
+                let ww = self.w(w);
+                (ww.ptr, ww.rows, ww.cols, Self::qtype(ww.quant), ww.quant.group(), ww.row_data, ww.groups)
+            };
+            let name = match qt {
+                4 => Some("k_gemm_tc_q4"),
+                8 => Some("k_gemm_tc_q8"),
+                0 => Some("k_gemm_tc_bf16"),
+                _ => None,
+            };
+            if let Some(name) = name {
+                let grid = (
+                    ((rows + 63) / 64) as u32,
+                    ((n + 127) / 128) as u32,
+                    1,
+                );
+                return self.launch(
+                    name,
+                    grid,
+                    (256, 1, 1),
+                    0,
+                    &[
+                        Arg::Ptr(wp),
+                        Arg::Ptr(self.ptr(x)),
+                        Arg::Ptr(self.ptr(out)),
+                        Arg::I32(rows as i32),
+                        Arg::I32(cols as i32),
+                        Arg::I32(n as i32),
+                        Arg::I32(gs as i32),
+                        Arg::I32(row_data as i32),
+                        Arg::I32(groups as i32),
+                    ],
+                );
+            }
+        }
+        self.gemv_t(w, x, out, n, false)
     }
 
     fn ensure_scratch(&mut self, n: usize) {
@@ -875,7 +934,7 @@ impl Backend for CudaBackend {
     }
 
     fn linear(&mut self, w: WeightId, x: ActId, out: ActId, n: usize) {
-        let _ = self.gemv_t(w, x, out, n, false);
+        let _ = self.matmul_t(w, x, out, n);
     }
 
     fn linear_silu_mul(&mut self, w: WeightId, x: ActId, out: ActId, n: usize) {
@@ -1230,7 +1289,7 @@ impl Backend for CudaBackend {
         let _total = (dims.indexer_n_heads + dims.indexer_kv_heads) * dims.indexer_head_dim;
         let split = self.sc().split_out;
         let split_p = self.ptr(split);
-        let _ = self.gemv_t(qk_w, x_in, split, n, false);
+        let _ = self.matmul_t(qk_w, x_in, split, n);
         // 2) q norm+rope, raw keys (moe_act scratch is always larger than n*ihd)
         let sc = self.sc();
         let raw_k = sc.moe_act;
@@ -1548,11 +1607,11 @@ impl Backend for CudaBackend {
         // gate into split_out[..n*inter], up into split_out[n*inter..]
         let split = self.sc().split_out;
         let split_p = self.ptr(split);
-        let _ = self.gemv_t(gate_w, x, split, n, false);
+        let _ = self.matmul_t(gate_w, x, split, n);
         // reuse the MoE act scratch for the up projection (n*inter fits)
         let up_buf = self.sc().moe_act;
         let up_p = self.ptr(up_buf);
-        let _ = self.gemv_t(up_w, x, up_buf, n, false);
+        let _ = self.matmul_t(up_w, x, up_buf, n);
         let _ = self.launch(
             "k_silu_mul",
             (((n * inter) as u32).div_ceil(256), 1, 1),
@@ -1560,7 +1619,7 @@ impl Backend for CudaBackend {
             0,
             &[Arg::Ptr(split_p), Arg::Ptr(up_p), Arg::Ptr(split_p), Arg::I32((n * inter) as i32)],
         );
-        let _ = self.gemv_t(down_w, split, out, n, false);
+        let _ = self.matmul_t(down_w, split, out, n);
         let sg = self.sc().shared_gate;
         let sg_p = self.ptr(sg);
         let _ = self.launch(
@@ -1693,6 +1752,10 @@ impl Backend for CudaBackend {
 
     fn sync(&self) {
         let _ = self.stream.sync();
+    }
+
+    fn free_memory(&self) -> u64 {
+        self.dev.free_mem().unwrap_or(0) as u64
     }
 }
 

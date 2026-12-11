@@ -500,4 +500,8 @@ pub trait Backend: Send {
     fn device_memory_used(&self) -> u64 {
         0
     }
+    /// Remaining device memory in bytes (0 when unknown, e.g. on CPU).
+    fn free_memory(&self) -> u64 {
+        0
+    }
 }

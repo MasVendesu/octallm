@@ -63,13 +63,24 @@ the KV cache alone is 232 GB. One 96 GB card holds 3–4 such requests at Q4.
 
 Prefill FLOPs ≈ `2 × 2.6 G MACs × tokens` (lm_head runs only on the last row).
 
-| Chunk size (`--max-prefill-chunk`) | Effective | 1 M-token prefill |
-|---|---|---|
-| 512 | low (experts re-read per chunk) | slow |
-| 2048–4096 | best with the current matvec kernels (~10–20 TFLOPS) | **≈ 4–8 min** |
+Since the tensor-core prefill GEMM landed (`k_gemm_tc_*`, bf16 `mma.sync
+m16n8k16`, used automatically for ≥64 tokens), prefill runs through the tensor
+cores: quantized weights are dequantised into shared-memory tiles once per
+128-token block and reused, dropping the compute cost ~3–4×.
 
-Prefill is dominated by the int4 dequantise + FMA path. Tensor-core GEMM kernels
-(bf16 `mma.sync`, or int4 `dp4a`/`dp2a`) would cut this 2–4× — next on the roadmap.
+| Chunk | VRAM | Per-step (1 M prompt) | Prefill 1 M | 20 K prompt |
+|---|---|---|---|---|
+| 2048 | ≈0.7 GB | ≈0.8 s | ≈2.5–3.5 min | ≈2 s |
+| 4096 | ≈1.3 GB | ≈1.5 s | ≈2.5–3 min | ≈2 s |
+| 8192 | ≈2.6 GB | ≈3 s | ≈2.5 min | ≈2 s |
+| 20480 | ≈6.1 GB | ≈7 s | ≈2.5 min | ≈2 s |
+
+Numbers are estimates for one RTX PRO 6000 / RTX 5090 (same 1.8 TB/s HBM); measure
+with `octallm bench`. The remaining cost is the per-block int4→bf16 dequantise plus
+the sequential GatedDeltaNet/conv scans, not the matmuls.
+
+`OCTALLM_DISABLE_TC=1` forces the old GEMV path (useful for A/B debugging);
+`OCTALLM_TC_MIN_TOKENS` changes the switch-over point (default 64).
 
 ### Decode at 1.1 M context
 
