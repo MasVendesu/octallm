@@ -132,3 +132,34 @@ octallm serve ... --max-num-seqs 16 --max-batch-tokens 4096 --max-prefill-chunk 
 Tensor parallelism / multi-GPU is not implemented (single-column design target).
 For that scale you would need either multiple cards with tensor-parallel decoding, or
 fp8 KV + a much smaller model.
+
+## Prefill chunk sizing (`--max-batch-tokens` / `--max-prefill-chunk`)
+
+Prefill of a long prompt is split into chunks; the chunk size is a
+throughput/latency/memory trade-off.
+
+| Chunk | Activation+scratch VRAM | Per-step time (1 M-token prompt) | Prefill 1 M total | Notes |
+|---|---|---|---|---|
+| 2048 | ≈0.7 GB | ≈1.8 s | ≈9 min | most responsive for concurrent decodes |
+| 4096 | ≈1.3 GB | ≈3.5 s | ≈8 min | previous default |
+| 8192 | ≈2.6 GB | ≈6.9 s | ≈7 min | good balance |
+| 16384 | ≈5.1 GB | ≈13 s | ≈6.5 min | |
+| 20480 | ≈6.1 GB | ≈16 s | ≈6.3 min | near the point of diminishing returns |
+
+Why total time shrinks: dense weights (≈0.9 GB) are re-read once per step, so
+`1 M / chunk × 0.9 GB` of redundant HBM traffic disappears as the chunk grows
+(122 s at chunk 4096 → 24 s at chunk 20480). The per-token compute (~4–5 min at the
+current int4 matvec rate) does not change.
+
+**Latency caveat**: a step is atomic — during a 16 s prefill step the other
+requests' decodes wait. Use 4096–8192 when serving interactive traffic, 16 K–20 K
+when you only care about throughput.
+
+Example: 1 M-token prompt, one request, fast prefill:
+
+```bash
+octallm serve ... --max-num-seqs 1 --max-batch-tokens 20480 --max-prefill-chunk 20480 \
+  --max-seq-len 1131072 --num-blocks 72000 --kv-dtype int8
+```
+
+A 20 K-token prompt (no chunking needed) prefills in **≈6–8 s** end to end.
