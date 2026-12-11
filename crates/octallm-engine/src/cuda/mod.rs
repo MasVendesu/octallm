@@ -56,6 +56,9 @@ struct CCache {
     layout: CacheLayout,
     kv_k: driver::CUdeviceptr,
     kv_v: driver::CUdeviceptr,
+    /// pinned host handles when the KV pool lives in RAM (null otherwise)
+    kv_k_host: *mut std::ffi::c_void,
+    kv_v_host: *mut std::ffi::c_void,
     /// per-(slot, kv head) int8 scales for K/V (only used when `kv_i8`)
     kv_sk: driver::CUdeviceptr,
     kv_sv: driver::CUdeviceptr,
@@ -108,6 +111,8 @@ struct Scratch {
 }
 
 /// Cheap availability probe (used by tests to skip gracefully).
+fn opts_verbose_zero_skip() -> bool { true }
+
 pub fn probe() -> Result<()> {
     let n = driver::device_count()?;
     if n == 0 {
@@ -606,11 +611,26 @@ impl Backend for CudaBackend {
         let tokens_total = l.num_blocks * l.block_size;
         let kv_i8 = l.kv_i8;
         let kv_elems = n_idx * tokens_total * kv_row;
-        let kv_bytes = kv_elems * if kv_i8 { 1 } else { 2 };
-        let kv_k = self.dev.alloc(kv_bytes).expect("kv OOM");
-        let kv_v = self.dev.alloc(kv_bytes).expect("kv OOM");
-        self.dev.memset_zero(kv_k, kv_bytes).expect("zero");
-        self.dev.memset_zero(kv_v, kv_bytes).expect("zero");
+        let elem = if l.kv_i4 { 1 } else if kv_i8 { 1 } else { 2 };
+        let kv_row_bits = if l.kv_i4 { l.kv_row_len().div_ceil(2) } else { l.kv_row_len() };
+        let kv_bytes = n_idx * tokens_total * kv_row_bits * elem;
+        let (kv_k, kv_v, kv_k_host, kv_v_host) = if l.kv_in_ram {
+            // "the shortfall comes from RAM": page-locked host memory mapped into
+            // the device address space, kernels read/write it over PCIe.
+            let (k, kh) = self.dev.alloc_host(kv_bytes).expect("host KV allocation failed (lower --num-blocks or RAM)");
+            let (v, vh) = self.dev.alloc_host(kv_bytes).expect("host KV allocation failed");
+            tracing::info!(
+                "kv pool in host RAM: {:.1} GiB x2 (pinned, device-mapped)",
+                kv_bytes as f64 / (1u64 << 30) as f64
+            );
+            (k, v, kh, vh)
+        } else {
+            let k = self.dev.alloc(kv_bytes).expect("kv OOM");
+            let v = self.dev.alloc(kv_bytes).expect("kv OOM");
+            self.dev.memset_zero(k, kv_bytes).expect("zero");
+            self.dev.memset_zero(v, kv_bytes).expect("zero");
+            (k, v, std::ptr::null_mut(), std::ptr::null_mut())
+        };
         let kv_scale_bytes = n_idx * tokens_total * l.num_kv_heads * 4;
         let kv_sk = self.dev.alloc(kv_scale_bytes.max(4)).expect("kv scale OOM");
         let kv_sv = self.dev.alloc(kv_scale_bytes.max(4)).expect("kv scale OOM");
@@ -627,7 +647,12 @@ impl Backend for CudaBackend {
         self.dev.memset_zero(conv, conv_bytes).expect("zero");
         let idx_hd = l.idx_hd();
         let comp_elems = n_slots * n_idx * l.indexer_groups_max * idx_hd;
-        let comp_bytes = comp_elems * if kv_i8 { 1 } else { 2 };
+        let idx_bytes = match l.idx_bits {
+            4 => comp_elems.div_ceil(2),
+            8 => comp_elems,
+            _ => comp_elems * 2,
+        };
+        let comp_bytes = idx_bytes;
         let idx_comp = self.dev.alloc(comp_bytes).expect("idx OOM");
         self.dev.memset_zero(idx_comp, comp_bytes).expect("zero");
         let comp_scale_bytes = n_slots * n_idx * l.indexer_groups_max * 4;
@@ -679,6 +704,8 @@ impl Backend for CudaBackend {
             layout: l,
             kv_k,
             kv_v,
+            kv_k_host,
+            kv_v_host,
             kv_sk,
             kv_sv,
             delta,
@@ -729,8 +756,12 @@ impl Backend for CudaBackend {
         let conv_per = layout.la_conv_dim * (layout.conv_kernel_dim - 1)
             + layout.hc_hidden * layout.ple_short_conv_state_len;
         let conv_bytes = n_slots * n_lin * conv_per * 2;
-        let comp_bytes = n_slots * n_idx * layout.indexer_groups_max * idx_hd
-            * if layout.kv_i8 { 1 } else { 2 };
+        let idx_bytes = match layout.idx_bits {
+            4 => (n_slots * n_idx * layout.indexer_groups_max * idx_hd).div_ceil(2),
+            8 => n_slots * n_idx * layout.indexer_groups_max * idx_hd,
+            _ => n_slots * n_idx * layout.indexer_groups_max * idx_hd * 2,
+        };
+        let comp_bytes = idx_bytes;
         let comp_scale_bytes = n_slots * n_idx * layout.indexer_groups_max * 4;
         let tail_bytes = n_slots * n_idx * layout.indexer_compress_ratio * idx_hd * 2;
         let tailcs = n_slots * n_idx * layout.indexer_compress_ratio * half * 4;
@@ -750,6 +781,9 @@ impl Backend for CudaBackend {
         let _ = self.dev.memset_zero(idx_tail_len, n_slots * n_idx * 4);
         let _ = self.dev.memset_zero(idx_groups, n_slots * n_idx * 4);
         let _ = self.dev.memset_zero(bt, n_slots * max_blocks * 4);
+        if layout.kv_in_ram && opts_verbose_zero_skip() {
+            tracing::debug!("kv in RAM: skipping KV zeroing on reset (pages are written before read)");
+        }
     }
 
     fn cache_reserve(&mut self, h: CacheHandle, slot: usize, n_tokens: usize) {
@@ -819,7 +853,11 @@ impl Backend for CudaBackend {
         };
         let _ = self.dev.memset_zero(delta + (slot * delta_elems * 4) as u64, delta_elems * 4);
         let _ = self.dev.memset_zero(conv + (slot * n_lin * conv_per * 2) as u64, n_lin * conv_per * 2);
-        let comp_slot = n_idx * layout.indexer_groups_max * idx_hd * if layout.kv_i8 { 1 } else { 2 };
+        let comp_slot = match layout.idx_bits {
+            4 => (n_idx * layout.indexer_groups_max * idx_hd).div_ceil(2),
+            8 => n_idx * layout.indexer_groups_max * idx_hd,
+            _ => n_idx * layout.indexer_groups_max * idx_hd * 2,
+        };
         let _ = self.dev.memset_zero(idx_comp + (slot * comp_slot) as u64, comp_slot);
         let _ = self.dev.memset_zero(idx_scale + (slot * n_idx * layout.indexer_groups_max * 4) as u64, n_idx * layout.indexer_groups_max * 4);
         let tail_slot = n_idx * layout.indexer_compress_ratio * idx_hd * 2;
@@ -1245,12 +1283,32 @@ impl Backend for CudaBackend {
         let nkv = layout.num_kv_heads;
         let hd = layout.head_dim;
         let tokens_total = layout.num_blocks * layout.block_size;
-        let elem = if layout.kv_i8 { 1usize } else { 2usize };
-        let layer_off = (idx * tokens_total * kv_row * elem) as u64;
+        let row_bytes = if layout.kv_i4 { kv_row.div_ceil(2) } else if layout.kv_i8 { kv_row } else { kv_row * 2 };
+        let layer_off = (idx * tokens_total * row_bytes) as u64;
         let scale_off = (idx * tokens_total * nkv * 4) as u64;
         let c = self.cache(h);
         let (kv_k, kv_v, slots) = (c.kv_k + layer_off, c.kv_v + layer_off, c.meta_slot);
-        if layout.kv_i8 {
+        if layout.kv_i4 {
+            let (sk, sv) = (c.kv_sk + scale_off, c.kv_sv + scale_off);
+            let _ = self.launch(
+                "k_kv_append_i4",
+                (n as u32, nkv as u32, 1),
+                (hd.min(256) as u32, 1, 1),
+                0,
+                &[
+                    Arg::Ptr(self.ptr(k)),
+                    Arg::Ptr(self.ptr(v)),
+                    Arg::Ptr(slots),
+                    Arg::I32(nkv as i32),
+                    Arg::I32(hd as i32),
+                    Arg::Ptr(kv_k),
+                    Arg::Ptr(kv_v),
+                    Arg::Ptr(sk),
+                    Arg::Ptr(sv),
+                    Arg::I32(n as i32),
+                ],
+            );
+        } else if layout.kv_i8 {
             let (sk, sv) = (c.kv_sk + scale_off, c.kv_sv + scale_off);
             let _ = self.launch(
                 "k_kv_append_i8",
@@ -1319,13 +1377,14 @@ impl Backend for CudaBackend {
         let gs = layout.indexer_compress_ratio;
         let half = layout.rotary_dim / 2;
         let stride_comp = layout.indexer_groups_max * ihd;
-        let kv_i8 = layout.kv_i8;
+        let _ = layout.idx_bits;
         let c = self.cache(h);
         let tail_k = c.idx_tail_k + (idx * gs * ihd * 2) as u64;
         let tail_cos = c.idx_tail_cos + (idx * gs * half * 4) as u64;
         let tail_sin = c.idx_tail_sin + (idx * gs * half * 4) as u64;
         let tail_len = c.idx_tail_len + (idx * 4) as u64;
-        let comp = c.idx_comp + (idx * stride_comp * if kv_i8 { 1 } else { 2 }) as u64;
+        let comp = c.idx_comp + (idx * stride_comp * if layout.idx_bits == 4 { 1 } else if layout.idx_bits == 8 { 2 } else { 4 }) as u64 / 2;
+        let comp = if layout.idx_bits == 4 { c.idx_comp + (idx * (stride_comp / 2)) as u64 } else if layout.idx_bits == 8 { c.idx_comp + (idx * stride_comp) as u64 } else { c.idx_comp + (idx * stride_comp * 2) as u64 };
         let comp_scale = c.idx_comp_scale + (idx * layout.num_slots * layout.indexer_groups_max * 4) as u64;
         let comp_groups = c.idx_comp_groups + (idx * 4) as u64;
         let (seq_off, counts) = (c.seq_offsets, c.counts);
@@ -1354,7 +1413,7 @@ impl Backend for CudaBackend {
                 Arg::Ptr(comp),
                 Arg::Ptr(comp_scale),
                 Arg::Ptr(comp_groups),
-                Arg::I32(kv_i8 as i32),
+                Arg::I32(layout.idx_bits as i32),
                 Arg::I32(layout.indexer_groups_max as i32),
                 Arg::I32(stride_comp as i32),
             ],
@@ -1366,9 +1425,9 @@ impl Backend for CudaBackend {
         let layout = self.cache(h).layout.clone();
         let idx = layout.indexed_ordinal(layer).expect("indexed ordinal");
         let ihd = layout.idx_hd();
-        let kv_i8 = layout.kv_i8;
+        let _ = layout.idx_bits;
         let stride_comp = layout.indexer_groups_max * ihd;
-        let comp = self.cache(h).idx_comp + (idx * stride_comp * if kv_i8 { 1 } else { 2 }) as u64;
+        let comp = if layout.idx_bits == 4 { self.cache(h).idx_comp + (idx * (stride_comp / 2)) as u64 } else if layout.idx_bits == 8 { self.cache(h).idx_comp + (idx * stride_comp) as u64 } else { self.cache(h).idx_comp + (idx * stride_comp * 2) as u64 };
         let comp_scale = self.cache(h).idx_comp_scale
             + (idx * layout.num_slots * layout.indexer_groups_max * 4) as u64;
         let (meta_complete, meta_seq, meta_pos, bt) = {
@@ -1409,7 +1468,7 @@ impl Backend for CudaBackend {
                     Arg::Ptr(meta_seq + (q0 * 4) as u64),
                     Arg::I32(stride_comp as i32),
                     Arg::I32(layout.indexer_groups_max as i32),
-                    Arg::I32(kv_i8 as i32),
+                    Arg::I32(layout.idx_bits as i32),
                     Arg::Ptr(meta_complete + (q0 * 4) as u64),
                     Arg::I32(dims.indexer_n_heads as i32),
                     Arg::I32(ihd as i32),
@@ -1499,8 +1558,8 @@ impl Backend for CudaBackend {
         let kv_row = layout.kv_row_len();
         let nkv = layout.num_kv_heads;
         let tokens_total = layout.num_blocks * layout.block_size;
-        let elem = if layout.kv_i8 { 1usize } else { 2usize };
-        let layer_off = (idx * tokens_total * kv_row * elem) as u64;
+        let row_bytes = if layout.kv_i4 { kv_row.div_ceil(2) } else if layout.kv_i8 { kv_row } else { kv_row * 2 };
+        let layer_off = (idx * tokens_total * row_bytes) as u64;
         let scale_off = (idx * tokens_total * nkv * 4) as u64;
         let c = self.cache(h);
         let (kv_k, kv_v, bt) = (c.kv_k + layer_off, c.kv_v + layer_off, c.block_table);
@@ -1508,7 +1567,35 @@ impl Backend for CudaBackend {
         let max_blocks = layout.max_seq_len.div_ceil(layout.block_size).max(1);
         let scale = (layout.head_dim as f32).powf(-0.5);
         let dims = self.dims.clone();
-        if layout.kv_i8 {
+        if layout.kv_i4 {
+            let (sk, sv) = (c.kv_sk + scale_off, c.kv_sv + scale_off);
+            let _ = self.launch(
+                "k_attention_i4",
+                (n as u32, dims.num_kv_heads as u32, 1),
+                (256, 1, 1),
+                0,
+                &[
+                    Arg::Ptr(self.ptr(q)),
+                    Arg::Ptr(kv_k),
+                    Arg::Ptr(kv_v),
+                    Arg::Ptr(sk),
+                    Arg::Ptr(sv),
+                    Arg::Ptr(idx_ptr),
+                    Arg::Ptr(meta_kvlen),
+                    Arg::Ptr(meta_seq),
+                    Arg::Ptr(bt),
+                    Arg::I32(max_blocks as i32),
+                    Arg::I32(layout.block_size as i32),
+                    Arg::I32(dims.num_q_heads as i32),
+                    Arg::I32(dims.num_kv_heads as i32),
+                    Arg::I32(dims.head_dim as i32),
+                    Arg::I32(use_index as i32),
+                    Arg::I32(nsets as i32),
+                    Arg::F32(scale),
+                    Arg::Ptr(self.ptr(out)),
+                ],
+            );
+        } else if layout.kv_i8 {
             let (sk, sv) = (c.kv_sk + scale_off, c.kv_sv + scale_off);
             let _ = self.launch(
                 "k_attention_i8",
@@ -1773,6 +1860,8 @@ impl Drop for CudaBackend {
             self.dev.free(w.ptr);
         }
         for c in self.caches.drain(..).flatten() {
+            self.dev.free_host(c.kv_k_host);
+            self.dev.free_host(c.kv_v_host);
             for p in [
                 c.kv_k, c.kv_v, c.kv_sk, c.kv_sv, c.delta, c.conv, c.idx_comp, c.idx_comp_scale,
                 c.idx_tail_k, c.idx_tail_cos,

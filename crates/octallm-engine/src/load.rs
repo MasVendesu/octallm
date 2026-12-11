@@ -175,7 +175,15 @@ pub fn cache_layout(g: &TextGeometry, opts: &LoadOptions) -> CacheLayout {
         dtype: DType::F32,
         kv_dtype: DType::F32,
         state_dtype: DType::F32,
-        kv_i8: opts.kv_i8,
+        kv_quant: match opts.kv_bits {
+            4 => Quant::Int4 { gs: 128 },
+            8 => Quant::Int8 { gs: 128 },
+            _ => Quant::Bf16,
+        },
+        kv_i8: opts.kv_bits == 8,
+        kv_i4: opts.kv_bits == 4,
+        idx_bits: opts.kv_bits,
+        kv_in_ram: opts.kv_in_ram,
     }
 }
 
@@ -190,7 +198,11 @@ pub fn cache_dir(model_dir: &Path) -> PathBuf {
 /// activations/scratch, then fill up to 96 % of the remaining budget with pages.
 pub fn auto_num_blocks(layout: &CacheLayout, backend: &dyn Backend, num_slots: usize) -> usize {
     const RESERVE: u64 = 1536 << 20;
-    let free = backend.free_memory();
+    let free = if layout.kv_in_ram {
+        host_available_bytes().saturating_sub(24 << 30) // leave room for the OS/page cache
+    } else {
+        backend.free_memory()
+    };
     let max_blocks = (layout.max_seq_len.div_ceil(layout.block_size) * num_slots).max(1);
     if free == 0 {
         // Unknown (CPU backend): keep a conservative default.
@@ -212,6 +224,18 @@ pub fn auto_num_blocks(layout: &CacheLayout, backend: &dyn Backend, num_slots: u
         blocks * layout.block_size
     );
     blocks
+}
+
+/// Free host RAM (Linux `/proc/meminfo`).
+pub fn host_available_bytes() -> u64 {
+    let txt = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+            return kb * 1024;
+        }
+    }
+    0
 }
 
 pub fn load_model(opts: &ModelLoadOptions) -> Result<(Model, TextGeometry)> {
@@ -268,7 +292,11 @@ pub fn load_model(opts: &ModelLoadOptions) -> Result<(Model, TextGeometry)> {
     layout.kv_dtype = backend.dtype();
     layout.state_dtype = DType::F32;
     // The CPU reference always keeps an exact f32 KV cache.
-    layout.kv_i8 = opts.load.kv_i8 && matches!(opts.device, Device::Cuda(_));
+    let on_gpu = matches!(opts.device, Device::Cuda(_));
+    layout.kv_i8 = opts.load.kv_bits == 8 && on_gpu;
+    layout.kv_i4 = opts.load.kv_bits == 4 && on_gpu;
+    layout.idx_bits = if layout.kv_i8 || layout.kv_i4 { opts.load.kv_bits } else { 0 };
+    layout.kv_in_ram = opts.load.kv_in_ram && on_gpu;
 
     // ---- weights ----
     let weights = if let Some(cache) = find_weights_cache(dir) {

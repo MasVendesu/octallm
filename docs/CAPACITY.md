@@ -174,3 +174,67 @@ octallm serve ... --max-num-seqs 1 --max-batch-tokens 20480 --max-prefill-chunk 
 ```
 
 A 20 K-token prompt (no chunking needed) prefills in **≈6–8 s** end to end.
+
+## Target: 64 concurrent requests at 1 M context (one 32 GB RTX 5090 + RAM)
+
+This is the extreme end of the design space. The engine now supports it structurally:
+`--kv-location ram` puts the KV page pool in **pinned host memory mapped into the
+device address space** (kernels read it over PCIe), and `--kv-dtype int4` packs both
+the KV pages and the indexer keys at 4 bits.
+
+### Capacity (64 × 1 M context = 64 M context tokens)
+
+| Item | Per token | 64 × 1 M | Where |
+|---|---|---|---|
+| KV pages, int4 | 5.1 KB | **327 GB** | host RAM (`--kv-location ram`) |
+| indexer keys, int4 | 0.16 KB | 10.2 GB | VRAM |
+| GatedDeltaNet state | — | 3.8 GB (63 MB × 64) | VRAM |
+| weights, Q4 (PLE on host) | — | 17.8 GB | VRAM |
+| activations + scratch | — | ≈1 GB | VRAM |
+| **VRAM total** | | **≈32.8 GB** | ⚠ just over 32 GB |
+| **RAM total** | | **≈327 GB** | ✅ of 472 GB |
+
+So 64 × 1 M **fits** with int4 KV in RAM, but VRAM is at the limit. Practical
+recommendations: 56 concurrent (VRAM ≈29 GB) or `--state-bf16`-style savings (roadmap).
+
+### Expected speed (bandwidth-bound)
+
+Per decode step (64 tokens):
+
+| Source | Traffic | Bandwidth | Time |
+|---|---|---|---|
+| indexer scan (int4, 250 K groups × 64) | 10.2 GB | VRAM 1.8 TB/s | ≈6 ms |
+| KV attention (2048 selected × 64, int4, from RAM) | 0.67 GB | PCIe ≈25 GB/s | ≈27 ms |
+| DeltaNet state (64 × 120 MB) | 7.7 GB | VRAM | ≈4 ms |
+| weights (Q4) | 1.6 GB | VRAM | ≈1 ms |
+| **total** | | | **≈38 ms → ≈1.6 k tok/s aggregate** |
+
+i.e. ~25 tok/s per stream; a 128 K-token answer takes ≈1.4 h. That is a *batch*
+workload profile, not interactive chat. Numbers assume a Gen4/5 x16 link; worst case
+(PCIe 3.0, ~10 GB/s) roughly halves it.
+
+### Recommended command
+
+```bash
+octallm serve --model <dir> --device cuda --quant q4 --ple-device host \
+  --kv-dtype int4 --kv-location ram \
+  --max-num-seqs 56 --max-batch-tokens 2048 --max-prefill-chunk 2048 \
+  --max-seq-len 1048576 --num-blocks 0        # 0 = size from free RAM
+```
+
+`--num-blocks 0` now sizes the pool from `MemAvailable` when the KV lives in RAM.
+Watch the startup log lines:
+
+```
+kv pool in host RAM: 310.0 GiB x2 (pinned, device-mapped)
+kv pool: 400.0 GiB free, 80 KiB per page -> 5600000 pages (89600000 tokens of context)
+```
+
+### Honest caveats
+
+* int4 KV is a quality trade-off (≈3–5 % per-element error). Attention averages over
+  2048 selected slots, so degradation is small but not zero — validate on your prompts.
+* Pinned host memory of 300+ GB is large; the OS may reserve a lot of it. Start with
+  `--num-blocks` sized to your real concurrency (e.g. 32 concurrent → 164 GB).
+* At this scale the prefill of 64 × 1 M tokens is ≈64 × 2.5 min of GPU compute; batch
+  these asynchronously.

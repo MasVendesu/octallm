@@ -37,6 +37,7 @@ pub struct LoadSpec<'a> {
     pub quant: &'a str,
     pub ple_device: &'a str,
     pub kv_dtype: &'a str,
+    pub kv_location: &'a str,
     pub num_slots: usize,
     pub max_batch_tokens: usize,
     pub max_seq_len: usize,
@@ -61,10 +62,16 @@ pub fn load_engine_parts(spec: &LoadSpec<'_>) -> Result<EngineParts> {
 
     let device = parse_device(spec.device)?;
     let ple_device = parse_ple_device(spec.ple_device)?;
-    let kv_i8 = match spec.kv_dtype {
-        "int8" | "i8" => true,
-        "bf16" | "auto" => false,
-        other => anyhow::bail!("unknown --kv-dtype {other} (use bf16 or int8)"),
+    let kv_bits: u8 = match spec.kv_dtype {
+        "int8" | "i8" => 8,
+        "int4" | "i4" => 4,
+        "bf16" | "auto" => 0,
+        other => anyhow::bail!("unknown --kv-dtype {other} (use bf16, int8 or int4)"),
+    };
+    let kv_in_ram = match spec.kv_location {
+        "ram" | "host" => true,
+        "vram" | "gpu" | "auto" => false,
+        other => anyhow::bail!("unknown --kv-location {other} (use vram or ram)"),
     };
     let quant = parse_quant(spec.quant)?;
 
@@ -87,7 +94,8 @@ pub fn load_engine_parts(spec: &LoadSpec<'_>) -> Result<EngineParts> {
         max_seq_len: spec.max_seq_len,
         kv_block_size: 16,
         num_blocks: spec.num_blocks,
-        kv_i8,
+        kv_bits,
+        kv_in_ram,
         disable_tc: std::env::var("OCTALLM_DISABLE_TC").is_ok(),
         tc_min_tokens: 64,
         verbose: spec.verbose,
@@ -237,10 +245,14 @@ pub struct ModelArgs {
     /// Where the n-gram (PLE) table lives: auto, host or device.
     #[arg(long, default_value = "auto")]
     pub ple_device: String,
-    /// KV-cache / indexer-key precision: bf16 or int8. int8 halves long-context
-    /// KV traffic and memory (≈0.2% per-element error).
+    /// KV-cache precision: bf16, int8 or int4 (int4 is needed for very long
+    /// contexts / high concurrency; quality is slightly lower).
     #[arg(long, default_value = "int8")]
     pub kv_dtype: String,
+    /// Where the KV page pool lives: vram (fast) or ram (pinned host memory,
+    /// enables contexts/concurrency that do not fit in VRAM).
+    #[arg(long, default_value = "vram")]
+    pub kv_location: String,
 }
 
 impl ModelArgs {
@@ -255,6 +267,7 @@ impl ModelArgs {
             quant: self.quant.as_str(),
             ple_device: self.ple_device.as_str(),
             kv_dtype: self.kv_dtype.as_str(),
+            kv_location: self.kv_location.as_str(),
             num_slots: cfg.num_slots,
             max_batch_tokens: cfg.max_batch_tokens,
             max_seq_len: cfg.max_seq_len,

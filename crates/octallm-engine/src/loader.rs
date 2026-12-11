@@ -191,8 +191,10 @@ pub struct LoadOptions {
     pub max_seq_len: usize,
     pub kv_block_size: usize,
     pub num_blocks: usize,
-    /// int8 KV cache + int8 indexer keys (default: on for CUDA, always f32 on CPU)
-    pub kv_i8: bool,
+    /// KV cache + indexer keys precision: 0 = checkpoint dtype (bf16), 8, or 4 bits
+    pub kv_bits: u8,
+    /// where the KV page pool lives: false = VRAM, true = pinned host RAM
+    pub kv_in_ram: bool,
     /// disable the tensor-core prefill GEMM (debug/validation)
     pub disable_tc: bool,
     /// token count from which prefill uses tensor cores instead of the GEMV path
@@ -212,7 +214,8 @@ impl Default for LoadOptions {
             max_seq_len: 8192,
             kv_block_size: 16,
             num_blocks: 0,
-            kv_i8: false,
+            kv_bits: 8,
+            kv_in_ram: false,
             disable_tc: false,
             tc_min_tokens: 64,
             verbose: true,

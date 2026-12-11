@@ -35,7 +35,8 @@ fn make_opts(device: Device, quant: Quant) -> ModelLoadOptions {
         max_seq_len: 128,
         kv_block_size: 16,
         num_blocks: 64,
-        kv_i8: false,
+        kv_bits: 8,
+        kv_in_ram: false,
         disable_tc: false,
         tc_min_tokens: 64,
         verbose: false,
@@ -142,7 +143,7 @@ fn cuda_int8_kv_is_finite() {
         return;
     }
     let mut opts = make_opts(Device::Cuda(0), Quant::Bf16);
-    opts.load.kv_i8 = true;
+    opts.load.kv_bits = 4;
     let (mut gpu, geom) = load_model(&opts).expect("cuda int8 load");
     let ids: Vec<u32> = vec![40, 1183, 264, 1407, 248046, 40, 1183, 2319, 17, 555, 900, 23, 771, 88, 1444, 3001,
                              42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65];

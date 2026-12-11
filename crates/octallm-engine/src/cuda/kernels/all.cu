@@ -940,6 +940,149 @@ extern "C" __global__ void k_attention_i8(const bf16* q, const signed char* kv_k
     for (int j = 0; j < per_lane; j++) orow[lane + j * 32] = f2b(acc[j] * inv);
 }
 
+// int4 KV append: same as the int8 version, but two 4-bit values per byte
+// (low nibble = even index, value = nibble-8; range -8..7, scale = amax/7).
+extern "C" __global__ void k_kv_append_i4(const bf16* k, const bf16* v, const u32* slots, int nkv, int hd,
+                                         unsigned char* kv_k, unsigned char* kv_v, float* sk, float* sv, int n) {
+    int t = blockIdx.x;
+    int kvh = blockIdx.y;
+    if (t >= n || kvh >= nkv) return;
+    u32 slot = slots[t];
+    int kv_row = nkv * hd;
+    int row_bytes = kv_row / 2;
+    const bf16* ks = k + (size_t)t * kv_row + kvh * hd;
+    const bf16* vs = v + (size_t)t * kv_row + kvh * hd;
+    __shared__ float sk_amax, sv_amax;
+    if (threadIdx.x == 0) {
+        sk_amax = 0.0f;
+        sv_amax = 0.0f;
+    }
+    __syncthreads();
+    float ka = 0.0f, va = 0.0f;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        ka = fmaxf(ka, fabsf(b2f(ks[i])));
+        va = fmaxf(va, fabsf(b2f(vs[i])));
+    }
+    ka = warp_reduce_max(ka);
+    va = warp_reduce_max(va);
+    if ((threadIdx.x & 31) == 0) {
+        atomicMax((int*)&sk_amax, __float_as_int(ka));
+        atomicMax((int*)&sv_amax, __float_as_int(va));
+    }
+    __syncthreads();
+    float kscale = sk_amax > 0.0f ? sk_amax / 7.0f : 0.0f;
+    float vscale = sv_amax > 0.0f ? sv_amax / 7.0f : 0.0f;
+    if (threadIdx.x == 0) {
+        sk[(size_t)slot * nkv + kvh] = kscale;
+        sv[(size_t)slot * nkv + kvh] = vscale;
+    }
+    unsigned char* kd = kv_k + (size_t)slot * row_bytes + kvh * (hd / 2);
+    unsigned char* vd = kv_v + (size_t)slot * row_bytes + kvh * (hd / 2);
+    float kinv = kscale > 0.0f ? 1.0f / kscale : 0.0f;
+    float vinv = vscale > 0.0f ? 1.0f / vscale : 0.0f;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        int qk = (int)__float2int_rn(b2f(ks[i]) * kinv) + 8;
+        int qv = (int)__float2int_rn(b2f(vs[i]) * vinv) + 8;
+        qk = max(0, min(15, qk));
+        qv = max(0, min(15, qv));
+        int byte = (kvh * (hd / 2)) + (i >> 1);
+        if ((i & 1) == 0) {
+            kd[i >> 1] = (unsigned char)((kd[i >> 1] & 0xF0) | qk);
+            vd[i >> 1] = (unsigned char)((vd[i >> 1] & 0xF0) | qv);
+        } else {
+            kd[i >> 1] = (unsigned char)((kd[i >> 1] & 0x0F) | (qk << 4));
+            vd[i >> 1] = (unsigned char)((vd[i >> 1] & 0x0F) | (qv << 4));
+        }
+        (void)byte;
+    }
+}
+
+__device__ __forceinline__ float deq_nib(const unsigned char* row, int idx, float scale) {
+    unsigned char byte = row[idx >> 1];
+    int nib = (idx & 1) ? (byte >> 4) : (byte & 0x0F);
+    return (float)(nib - 8) * scale;
+}
+
+// int4 attention (same structure as the int8 kernel).
+extern "C" __global__ void k_attention_i4(const bf16* q, const unsigned char* kv_k, const unsigned char* kv_v,
+                                          const float* sk, const float* sv, const u32* indices,
+                                          const u32* kv_len, const u32* seq_of_token,
+                                          const u32* block_table, int max_blocks, int block_size,
+                                          int nq, int nkv, int hd, int use_index, int nsets,
+                                          float scale, bf16* out) {
+    int t = blockIdx.x;
+    int kvh = blockIdx.y;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int group = nq / nkv;
+    if (warp >= group) return;
+    int qh = kvh * group + warp;
+    const int per_lane = hd / 32;
+    float qreg[8];
+    const bf16* qrow = q + ((size_t)t * nq + qh) * hd;
+    for (int j = 0; j < per_lane; j++) qreg[j] = b2f(qrow[lane + j * 32]);
+    float acc[8];
+    for (int j = 0; j < per_lane; j++) acc[j] = 0.0f;
+    float m = -1e30f, l = 0.0f;
+    int kv_row = nkv * hd;
+    int row_bytes = kv_row / 2;
+    const u32* bt = block_table + (size_t)seq_of_token[t] * max_blocks;
+    int count = use_index ? nsets : (int)kv_len[t];
+    for (int ii = 0; ii < count; ii++) {
+        u32 slot;
+        if (use_index) {
+            slot = indices[(size_t)t * nsets + ii];
+            if (slot == 0xFFFFFFFFu) continue;
+        } else {
+            int p = ii;
+            int block = (int)bt[p / block_size];
+            slot = (u32)block * (u32)block_size + (u32)(p % block_size);
+        }
+        int si = (int)slot * nkv + kvh;
+        float ksc = sk[si], vsc = sv[si];
+        const unsigned char* krow = kv_k + (size_t)slot * row_bytes + kvh * (hd / 2);
+        const unsigned char* vrow = kv_v + (size_t)slot * row_bytes + kvh * (hd / 2);
+        float s = 0.0f;
+        for (int j = 0; j < per_lane; j++) s += qreg[j] * deq_nib(krow, lane + j * 32, ksc);
+        s = warp_reduce_sum(s);
+        s = __shfl_sync(0xffffffffu, s, 0);
+        s *= scale;
+        float m_new = fmaxf(m, s);
+        float corr = __expf(m - m_new);
+        float p = __expf(s - m_new);
+        l = l * corr + p;
+        for (int j = 0; j < per_lane; j++) acc[j] = acc[j] * corr + p * deq_nib(vrow, lane + j * 32, vsc);
+        m = m_new;
+    }
+    float inv = 1.0f / l;
+    bf16* orow = out + ((size_t)t * nq + qh) * hd;
+    for (int j = 0; j < per_lane; j++) orow[lane + j * 32] = f2b(acc[j] * inv);
+}
+
+// int4 indexer keys: quantize (pool) and dequantize (score) with a per-group scale.
+extern "C" __global__ void k_indexer_pool_i4_store(const float* pooled, unsigned char* comp_i4,
+                                                   float* comp_scale, int group, int ihd) {
+    int gid = blockIdx.x;
+    int base = gid * ihd;
+    __shared__ float amax;
+    if (threadIdx.x == 0) amax = 0.0f;
+    __syncthreads();
+    float a = 0.0f;
+    for (int i = threadIdx.x; i < ihd; i += blockDim.x) a = fmaxf(a, fabsf(pooled[base + i]));
+    a = warp_reduce_max(a);
+    if ((threadIdx.x & 31) == 0) atomicMax((int*)&amax, __float_as_int(a));
+    __syncthreads();
+    float qs = amax > 0.0f ? amax / 7.0f : 0.0f;
+    float inv = qs > 0.0f ? 1.0f / qs : 0.0f;
+    unsigned char* dst = comp_i4 + (size_t)gid * (ihd / 2);
+    for (int i = threadIdx.x; i < ihd; i += blockDim.x) {
+        int q = (int)__float2int_rn(pooled[base + i] * inv) + 8;
+        q = max(0, min(15, q));
+        if ((i & 1) == 0) dst[i >> 1] = (unsigned char)((dst[i >> 1] & 0xF0) | q);
+        else dst[i >> 1] = (unsigned char)((dst[i >> 1] & 0x0F) | (q << 4));
+    }
+    if (threadIdx.x == 0) comp_scale[group] = qs;
+}
+
 // Indexer q: per-head RMSNorm + partial RoPE; also emits the raw (pre-norm) keys
 // used for pooling.
 extern "C" __global__ void k_indexer_q(const bf16* qk, const bf16* qn_w, const float* cos, const float* sin,
@@ -988,7 +1131,7 @@ extern "C" __global__ void k_indexer_pool(const bf16* raw_k, const float* cos, c
                                           int ihd, int gs, int half, float eps, const bf16* kn_w,
                                           bf16* tail_k, float* tail_cos, float* tail_sin, int* tail_len,
                                           bf16* comp_bf16, signed char* comp_i8, float* comp_scale,
-                                          int* comp_groups, int is_i8, int groups_max, int stride_comp) {
+                                          int* comp_groups, int idx_bits, int groups_max, int stride_comp) {
     int seq = blockIdx.x;
     int cnt = (int)counts[seq];
     if (cnt <= 0) return;
@@ -1039,7 +1182,7 @@ extern "C" __global__ void k_indexer_pool(const bf16* raw_k, const float* cos, c
                 pooled[i + half] = x2 * c + x1 * s;
             }
             __syncthreads();
-            if (is_i8 && g < groups_max) {
+            if ((idx_bits == 4 || idx_bits == 8) && g < groups_max) {
                 __shared__ float amax;
                 if (threadIdx.x == 0) amax = 0.0f;
                 __syncthreads();
@@ -1048,12 +1191,23 @@ extern "C" __global__ void k_indexer_pool(const bf16* raw_k, const float* cos, c
                 a = warp_reduce_max(a);
                 if ((threadIdx.x & 31) == 0) atomicMax((int*)&amax, __float_as_int(a));
                 __syncthreads();
-                float qs = amax > 0.0f ? amax / 127.0f : 0.0f;
+                float qmax = idx_bits == 4 ? 7.0f : 127.0f;
+                float qs = amax > 0.0f ? amax / qmax : 0.0f;
                 float inv = qs > 0.0f ? 1.0f / qs : 0.0f;
-                for (int i = threadIdx.x; i < ihd; i += blockDim.x)
-                    cp8[(size_t)g * ihd + i] = (signed char)__float2int_rn(pooled[i] * inv);
+                if (idx_bits == 4) {
+                    unsigned char* dst = (unsigned char*)(cp8 + (size_t)g * (ihd / 2));
+                    for (int i = threadIdx.x; i < ihd; i += blockDim.x) {
+                        int q = (int)__float2int_rn(pooled[i] * inv) + 8;
+                        q = max(0, min(15, q));
+                        if ((i & 1) == 0) dst[i >> 1] = (unsigned char)((dst[i >> 1] & 0xF0) | q);
+                        else dst[i >> 1] = (unsigned char)((dst[i >> 1] & 0x0F) | (q << 4));
+                    }
+                } else {
+                    for (int i = threadIdx.x; i < ihd; i += blockDim.x)
+                        cp8[(size_t)g * ihd + i] = (signed char)__float2int_rn(pooled[i] * inv);
+                }
                 if (threadIdx.x == 0) cps[g] = qs;
-            } else if (!is_i8 && g < groups_max) {
+            } else if (idx_bits == 0 && g < groups_max) {
                 for (int i = threadIdx.x; i < ihd; i += blockDim.x) cp[(size_t)g * ihd + i] = f2b(pooled[i]);
             }
             if (threadIdx.x == 0 && g < groups_max) comp_groups[seq] = g + 1;
@@ -1073,7 +1227,7 @@ extern "C" __global__ void k_indexer_pool(const bf16* raw_k, const float* cos, c
 extern "C" __global__ void k_indexer_scores(const bf16* q_idx, const bf16* comp_bf16,
                                             const signed char* comp_i8, const float* comp_scale,
                                             const u32* seq_of_token, int stride_comp, int groups_max,
-                                            int is_i8, const u32* complete_groups, int nh, int ihd,
+                                            int idx_bits, const u32* complete_groups, int nh, int ihd,
                                             int q_tile, int g_count, float* scores, int score_stride) {
     int t = blockIdx.x;
     int chunk = blockIdx.y;
@@ -1095,7 +1249,15 @@ extern "C" __global__ void k_indexer_scores(const bf16* q_idx, const bf16* comp_
         for (int hh = 0; hh < nh; hh++) {
             const bf16* qh = q_idx + ((size_t)t * nh + hh) * ihd;
             float local = 0.0f;
-            if (is_i8) {
+            if (idx_bits == 4) {
+                const unsigned char* kg = (const unsigned char*)(k8 + (size_t)g * (ihd / 2));
+                float s = kscale[g];
+                for (int i = 0; i < ihd; i++) {
+                    unsigned char byte = kg[i >> 1];
+                    int nib = (i & 1) ? (byte >> 4) : (byte & 0x0F);
+                    local += b2f(qh[i]) * ((float)(nib - 8) * s);
+                }
+            } else if (idx_bits == 8) {
                 const signed char* kg = k8 + (size_t)g * ihd;
                 float s = kscale[g];
                 for (int i = 0; i < ihd; i++) local += b2f(qh[i]) * ((float)kg[i] * s);

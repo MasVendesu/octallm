@@ -34,6 +34,9 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
 pub const CU_EVENT_DEFAULT: c_uint = 0;
+/// `cuMemHostAlloc` flags: page-locked and mapped into the device address space.
+pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x01;
+pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
 
 /// One launch argument; we keep the typed value alive in a `KernelArg`.
 #[derive(Clone, Copy)]
@@ -71,6 +74,9 @@ type FnCuMemcpyHtoD = unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) ->
 type FnCuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult;
 type FnCuMemcpyDtoD = unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize) -> CUresult;
 type FnCuMemsetD8 = unsafe extern "C" fn(CUdeviceptr, u8, usize) -> CUresult;
+type FnCuMemHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CUresult;
+type FnCuMemHostGetDevicePointer = unsafe extern "C" fn(*mut CUdeviceptr, *mut c_void, c_uint) -> CUresult;
+type FnCuMemFreeHost = unsafe extern "C" fn(*mut c_void) -> CUresult;
 type FnCuMemsetD32 = unsafe extern "C" fn(CUdeviceptr, c_uint, usize) -> CUresult;
 type FnCuModuleLoadDataEx =
     unsafe extern "C" fn(*mut CUmodule, *const c_void, c_uint, *mut c_int, *mut *mut c_void) -> CUresult;
@@ -116,6 +122,9 @@ pub struct Driver {
     pub cuMemcpyDtoH: FnCuMemcpyDtoH,
     pub cuMemcpyDtoD: FnCuMemcpyDtoD,
     pub cuMemsetD8: FnCuMemsetD8,
+    pub cuMemHostAlloc: FnCuMemHostAlloc,
+    pub cuMemHostGetDevicePointer: FnCuMemHostGetDevicePointer,
+    pub cuMemFreeHost: FnCuMemFreeHost,
     pub cuMemsetD32: FnCuMemsetD32,
     pub cuModuleLoadDataEx: FnCuModuleLoadDataEx,
     pub cuModuleGetFunction: FnCuModuleGetFunction,
@@ -187,6 +196,9 @@ impl Driver {
             cuMemcpyDtoH: sym!("cuMemcpyDtoH_v2", FnCuMemcpyDtoH),
             cuMemcpyDtoD: sym!("cuMemcpyDtoD_v2", FnCuMemcpyDtoD),
             cuMemsetD8: sym!("cuMemsetD8_v2", FnCuMemsetD8),
+            cuMemHostAlloc: sym!("cuMemHostAlloc", FnCuMemHostAlloc),
+            cuMemHostGetDevicePointer: sym!("cuMemHostGetDevicePointer_v2", FnCuMemHostGetDevicePointer),
+            cuMemFreeHost: sym!("cuMemFreeHost", FnCuMemFreeHost),
             cuMemsetD32: sym!("cuMemsetD32_v2", FnCuMemsetD32),
             cuModuleLoadDataEx: sym!("cuModuleLoadDataEx", FnCuModuleLoadDataEx),
             cuModuleGetFunction: sym!("cuModuleGetFunction", FnCuModuleGetFunction),
@@ -301,6 +313,41 @@ impl Device {
             // SAFETY: pointer came from cuMemAlloc.
             unsafe {
                 let _ = (self.driver.cuMemFree)(p);
+            }
+        }
+    }
+
+    /// Page-locked host memory mapped into the device address space: kernels can
+    /// read/write it directly over PCIe. Used for the KV cache when it does not fit
+    /// in VRAM ("the shortfall comes from RAM").
+    pub fn alloc_host(&self, bytes: usize) -> Result<(CUdeviceptr, *mut c_void)> {
+        let mut host: *mut c_void = std::ptr::null_mut();
+        // SAFETY: driver call with a valid out-pointer.
+        unsafe {
+            ck(
+                &self.driver,
+                (self.driver.cuMemHostAlloc)(
+                    &mut host,
+                    bytes.max(4096),
+                    CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP,
+                ),
+                "cuMemHostAlloc",
+            )?;
+            let mut dev: CUdeviceptr = 0;
+            ck(
+                &self.driver,
+                (self.driver.cuMemHostGetDevicePointer)(&mut dev, host, 0),
+                "cuMemHostGetDevicePointer",
+            )?;
+            Ok((dev, host))
+        }
+    }
+
+    pub fn free_host(&self, host: *mut c_void) {
+        if !host.is_null() {
+            // SAFETY: pointer came from cuMemHostAlloc.
+            unsafe {
+                let _ = (self.driver.cuMemFreeHost)(host);
             }
         }
     }

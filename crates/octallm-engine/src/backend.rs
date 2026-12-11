@@ -178,9 +178,15 @@ pub struct CacheLayout {
     pub dtype: DType,
     pub kv_dtype: DType,
     pub state_dtype: DType,
-    /// store KV pages and indexer compressed keys as int8 (halves KV traffic and
-    /// memory; ~0.2 % per-element error, standard practice for long-context serving)
+    /// KV / indexer-key precision (bf16, int8 or int4)
+    pub kv_quant: octallm_core::quant::Quant,
+    /// int8/int4 KV cache (derived from `kv_quant`)
     pub kv_i8: bool,
+    pub kv_i4: bool,
+    /// indexer compressed-key precision: 0 = bf16, 8 = int8, 4 = int4
+    pub idx_bits: u8,
+    /// keep the KV page pool in pinned host memory (mapped, zero-copy over PCIe)
+    pub kv_in_ram: bool,
 }
 
 impl CacheLayout {
