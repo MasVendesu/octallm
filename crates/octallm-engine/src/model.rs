@@ -241,8 +241,17 @@ impl Model {
         // ---- embeddings + hyper-connection initialisation ----
         self.backend.embed_gather(self.w.embed, self.ws.ids, self.ws.x, n);
         self.dump("emb", self.ws.x, n * h);
+        if std::env::var_os("OCTALLM_DEBUG_STATS").is_some() {
+            let v = self.backend.download_f32(self.ws.x, n * h);
+            let mean = v.iter().sum::<f32>() / v.len() as f32;
+            let var = v.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / v.len() as f32;
+            tracing::info!(
+                "embed stats: first8={:?} mean={mean:.5} std={:.5}",
+                &v[..8.min(v.len())],
+                var.sqrt()
+            );
+        }
         self.backend.hc_broadcast(self.ws.x, self.ws.hyper, n);
-        self.backend.check("embed")?;
 
         let use_index = meta
             .kv_len_of_token
@@ -252,7 +261,8 @@ impl Model {
         let layers = std::mem::take(&mut self.w.layers);
         for (layer, lw) in layers.iter().enumerate() {
             // ---------- PLE (only on the configured layer) ----------
-            if let Some(plew) = &lw.ple {
+            let ple_enabled = std::env::var_os("OCTALLM_NO_PLE").is_none();
+            if let (true, Some(plew)) = (ple_enabled, lw.ple.as_ref()) {
                 if let Some(table) = self.ple_weight {
                     self.backend.ngram_gather(table, self.ws.ngram_ids, self.ws.ple_emb, n);
                 } else if let Some(table) = &self.ple {
@@ -537,6 +547,14 @@ impl Model {
             TOPK_LOGITS,
         );
         self.backend.check("final.topk_logits")?;
+        if std::env::var_os("OCTALLM_DEBUG_STATS").is_some() {
+            let lg = self.backend.download_f32(self.ws.logits, nseq * g.vocab_size);
+            let row = &lg[(nseq - 1) * g.vocab_size..];
+            let mut idx: Vec<usize> = (0..row.len()).collect();
+            idx.sort_unstable_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap());
+            let top: Vec<(u32, f32)> = idx[..5].iter().map(|&i| (i as u32, row[i])).collect();
+            tracing::info!("logits stats: top5={top:?} mean={:.4}", row.iter().sum::<f32>() / row.len() as f32);
+        }
         Ok(())
     }
 

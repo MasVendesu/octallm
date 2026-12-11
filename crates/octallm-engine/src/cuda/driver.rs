@@ -562,7 +562,7 @@ impl Stream {
             .map(|b| b.as_mut_ptr() as *mut c_void)
             .collect();
         // SAFETY: argument pointers outlive the call; grid/block sizes are caller-checked.
-        unsafe {
+        let launch_res = unsafe {
             ck(
                 &self.driver,
                 (self.driver.cuLaunchKernel)(
@@ -579,7 +579,10 @@ impl Stream {
                     std::ptr::null_mut(),
                 ),
                 name,
-            )?;
+            )
+        };
+        if let Err(e) = &launch_res {
+            tracing::error!("launch {name} failed: {e:#}");
         }
         if launch_stats() {
             use std::sync::atomic::{AtomicU64, Ordering};

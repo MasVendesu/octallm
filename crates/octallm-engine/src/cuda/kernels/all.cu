@@ -50,8 +50,25 @@ __device__ __forceinline__ void block_reduce_atomic(float local, float* shared, 
 }
 
 
+// Quantisation scales are IEEE half (f16) so they keep ~3 decimal digits; they were
+// stored with f16::from_f32() and must not be read as bfloat16.
+__device__ __forceinline__ float f16_bits_to_f32_dev(unsigned short h) {
+    int sign = (h >> 15) & 1;
+    int exp = (h >> 10) & 0x1F;
+    int mant = h & 0x3FF;
+    float v;
+    if (exp == 0) {
+        v = mant == 0 ? 0.0f : ((float)mant * 5.9604644775390625e-8f);
+    } else if (exp == 31) {
+        v = mant ? (0.0f / 0.0f) : (1.0f / 0.0f);
+    } else {
+        v = __uint_as_float((unsigned)((exp - 15 + 127) << 23) | ((unsigned)mant << 13));
+    }
+    return sign ? -v : v;
+}
+
 __device__ __forceinline__ float deq(const unsigned char* row, const bf16* srow, int gs, int idx, int qtype) {
-    float s = b2f(srow[idx / gs]);
+    float s = f16_bits_to_f32_dev(((const unsigned short*)srow)[idx / gs]);
     float v;
     if (qtype == 4) {
         unsigned char byte = row[idx >> 1];
