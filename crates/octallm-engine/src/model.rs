@@ -184,7 +184,7 @@ impl Model {
             ws,
             ngram_scratch: Vec::new(),
             ngram_pairs_scratch: Vec::new(),
-            dump_layers: false,
+            dump_layers: std::env::var_os("OCTALLM_DUMP_LAYERS").is_some(),
             layer_dumps: Vec::new(),
             dump_parts: false,
             parts: Vec::new(),
@@ -547,6 +547,24 @@ impl Model {
             TOPK_LOGITS,
         );
         self.backend.check("final.topk_logits")?;
+        if let Some(dir) = std::env::var_os("OCTALLM_DUMP_LAYERS") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            for (i, d) in self.layer_dumps.iter().enumerate() {
+                let mut buf = Vec::with_capacity(d.len() * 4);
+                for v in d {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                let _ = std::fs::write(dir.join(format!("eng_layer{i}.f32")), buf);
+            }
+            let lgt = self.backend.download_f32(self.ws.logits, nseq * g.vocab_size);
+            let mut buf = Vec::with_capacity(lgt.len() * 4);
+            for v in &lgt {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            let _ = std::fs::write(dir.join("eng_logits.f32"), buf);
+            tracing::info!("wrote {} layer dumps to {}", self.layer_dumps.len(), dir.display());
+        }
         if std::env::var_os("OCTALLM_DEBUG_STATS").is_some() {
             let lg = self.backend.download_f32(self.ws.logits, nseq * g.vocab_size);
             let row = &lg[(nseq - 1) * g.vocab_size..];

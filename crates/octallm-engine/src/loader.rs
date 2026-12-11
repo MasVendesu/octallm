@@ -217,7 +217,7 @@ impl Default for LoadOptions {
             kv_bits: 8,
             kv_in_ram: false,
             disable_tc: false,
-            tc_min_tokens: 64,
+            tc_min_tokens: usize::MAX, // TC GEMM not validated yet: keep the GEMV path
             verbose: true,
         }
     }

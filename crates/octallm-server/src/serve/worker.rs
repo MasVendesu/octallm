@@ -24,7 +24,7 @@ pub struct WorkerStatus {
 
 impl WorkerStatus {
     pub fn is_healthy(&self) -> bool {
-        self.alive.load(Ordering::Relaxed) && self.consecutive_failures.load(Ordering::Relaxed) < 3
+        self.alive.load(Ordering::Relaxed) && self.consecutive_failures.load(Ordering::Relaxed) == 0
     }
 }
 
@@ -103,8 +103,8 @@ fn run(
                     let n = status.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
                     tracing::error!("engine step failed ({n} in a row): {e:#}");
                     engine.abort_all();
-                    if n >= 5 {
-                        tracing::error!("engine is failing repeatedly; exiting so a supervisor can restart it");
+                    if n >= 1 {
+                        tracing::error!("engine step failed: the CUDA context is unrecoverable; exiting so a supervisor can restart it");
                         status.alive.store(false, Ordering::Relaxed);
                         std::process::exit(1);
                     }
@@ -113,8 +113,8 @@ fn run(
                     let n = status.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
                     tracing::error!("engine step panicked ({n} in a row); aborting in-flight requests");
                     engine.abort_all();
-                    if n >= 5 {
-                        tracing::error!("engine panicked repeatedly; exiting so a supervisor can restart it");
+                    if n >= 1 {
+                        tracing::error!("engine panicked: exiting so a supervisor can restart it");
                         status.alive.store(false, Ordering::Relaxed);
                         std::process::exit(1);
                     }
