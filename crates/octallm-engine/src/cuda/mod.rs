@@ -126,6 +126,9 @@ pub struct CudaBackend {
     caches: Vec<Option<CCache>>,
     scratch: Option<Scratch>,
     tc: usize,   // bf16 size
+    mem_tensors: u64,
+    mem_weights: u64,
+    mem_cache: u64,
     last_kvlen_max: usize,
     last_n: usize,
     /// complete compressed groups per token (host copy, used to size the top-k)
@@ -205,6 +208,9 @@ impl CudaBackend {
             caches: Vec::new(),
             scratch: None,
             tc: 2,
+            mem_tensors: 0,
+            mem_weights: 0,
+            mem_cache: 0,
             last_kvlen_max: 0,
             last_n: 0,
             last_complete: Vec::new(),
@@ -235,6 +241,7 @@ impl CudaBackend {
 
     fn alloc_raw(&mut self, bytes: usize, dt: TDType, len: usize) -> ActId {
         let ptr = self.dev.alloc(bytes).expect("cuda out of memory");
+        self.mem_tensors += bytes as u64;
         self.tensors.push(Some(CTensor { ptr, bytes, dt, len }));
         (self.tensors.len() - 1) as ActId
     }
@@ -500,6 +507,7 @@ impl Backend for CudaBackend {
     fn weight(&mut self, rows: usize, cols: usize, quant: Quant) -> WeightId {
         let bytes = quant.blob_len(rows, cols);
         let ptr = self.dev.alloc(bytes).expect("cuda OOM");
+        self.mem_weights += bytes as u64;
         let row_data = match quant {
             Quant::Int4 { .. } => cols.div_ceil(2),
             Quant::Int8 { .. } => cols,
@@ -594,6 +602,20 @@ impl Backend for CudaBackend {
         let counts = self.dev.alloc(n_slots * 4).expect("counts OOM");
         let free_blocks: Vec<u32> = (0..l.num_blocks as u32).rev().collect();
 
+        self.mem_cache += (kv_bytes * 2
+            + kv_scale_bytes * 2
+            + delta_bytes
+            + conv_bytes
+            + comp_bytes
+            + comp_scale_bytes
+            + tail_bytes
+            + tailcs_bytes * 2
+            + (n_slots * n_idx * 4)
+            + (n_slots * n_idx * 4)
+            + bt_bytes
+            + meta_bytes * 5
+            + nmax * 0
+            + n_slots * 8) as u64;
         self.caches.push(Some(CCache {
             layout: l,
             kv_k,

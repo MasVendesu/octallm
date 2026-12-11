@@ -122,3 +122,63 @@ fn engine_batches_two_sequences() {
     assert_eq!(r1.1, expect2.0, "batched seq 1 must match the single-sequence run");
     eprintln!("batched run matched single-sequence results in {steps} steps");
 }
+
+/// Validates that a large prefill chunk allocation works (workspace sizing, cache
+/// layout) without running a full forward: the CUDA path uses the same sizing code.
+#[test]
+fn large_prefill_chunk_allocates() {
+    if !root().join("models/tiny/model.safetensors").exists() {
+        eprintln!("skipping");
+        return;
+    }
+    let r = root();
+    for chunk in [512usize, 4096] {
+        let mut o = ModelLoadOptions::default();
+        o.device = Device::Cpu;
+        o.ple_device = PleDevice::Host;
+        o.load = LoadOptions {
+            model_dir: r.join("models/tiny"),
+            quant: Quant::Bf16,
+            ple_quant: None,
+            ple_cache: None,
+            max_batch_tokens: chunk,
+            num_slots: 2,
+            max_seq_len: 2048,
+            kv_block_size: 16,
+            num_blocks: 256,
+            kv_i8: false,
+            verbose: false,
+        };
+        let (mut m, geom) = load_model(&o).expect("load");
+        // tiny forward with a chunk-sized prefill (first `chunk` tokens capped by prompt)
+        let n = chunk.min(2048);
+        let ids: Vec<u32> = (0..n).map(|i| (40 + i as u32 * 7) % 248000).collect();
+        m.reset_cache();
+        m.reserve(0, n);
+        let mut meta = octallm_engine::backend::TokenMeta::default();
+        for p in 0..n as u32 {
+            meta.seq_of_token.push(0);
+            meta.pos_of_token.push(p);
+            meta.slot_of_token.push(p);
+            meta.kv_len_of_token.push(p + 1);
+        }
+        let pairs: Vec<(u32, u32)> = (0..n)
+            .map(|p| {
+                (
+                    if p >= 2 { ids[p - 2] } else { geom.ple_eos_token },
+                    if p >= 1 { ids[p - 1] } else { geom.ple_eos_token },
+                )
+            })
+            .collect();
+        if n >= 4096 {
+            // CPU forward of 4096 tokens on the tiny model is too slow for CI; we
+            // only validate allocation at that size.
+            eprintln!("chunk {chunk}: allocated OK (forward skipped for speed)");
+            continue;
+        }
+        m.forward(&meta, &ids, &pairs, &[n as u32 - 1]).expect("forward");
+        let (v, _) = m.read_topk(1);
+        assert!(v[0].is_finite(), "logits not finite");
+        eprintln!("chunk {chunk}: forward OK, top1 = {}", v[0]);
+    }
+}

@@ -313,6 +313,16 @@ pub fn load_model(opts: &ModelLoadOptions) -> Result<(Model, TextGeometry)> {
     let nmax = opts.load.max_batch_tokens;
     let num_slots = opts.load.num_slots;
     let model = Model::new(geom.clone(), backend, dims, weights, ple, ple_weight, nmax, num_slots, layout)?;
+    if opts.load.verbose {
+        let total = model.backend.device_memory_used();
+        if total > 0 {
+            tracing::info!(
+                "vram in use by the engine: {:.2} GiB (frontend's own accounting; \
+                 weights + activations + KV pool)",
+                total as f64 / (1u64 << 30) as f64
+            );
+        }
+    }
     Ok((model, geom))
 }
 
