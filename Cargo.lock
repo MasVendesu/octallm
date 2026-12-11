@@ -852,13 +852,11 @@ dependencies = [
  "bytemuck",
  "half",
  "memmap2",
- "parking_lot",
  "rayon",
  "serde",
  "serde_json",
  "thiserror",
  "tokenizers",
- "tracing",
 ]
 
 [[package]]
