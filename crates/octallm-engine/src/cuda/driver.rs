@@ -536,7 +536,7 @@ impl Stream {
                     ptrs.as_mut_ptr(),
                     std::ptr::null_mut(),
                 ),
-                concat!("cuLaunchKernel"),
+                name,
             )?;
         }
         let _ = name;
