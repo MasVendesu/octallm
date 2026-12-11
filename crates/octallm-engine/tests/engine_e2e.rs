@@ -1,0 +1,123 @@
+//! End-to-end engine test: scheduler + continuous batching + KV cache + sampling,
+//! checked against the greedy continuation of the official reference.
+
+use octallm_core::quant::Quant;
+use octallm_core::sampling::SampleParams;
+use octallm_core::tokenizer;
+use octallm_engine::{load_model, Device, Engine, EngineConfig, GenerateRequest, LoadOptions, ModelLoadOptions, PleDevice};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn engine(num_seqs: usize, batch_tokens: usize) -> (Engine, octallm_core::config::TextGeometry) {
+    let r = root();
+    let mut o = ModelLoadOptions::default();
+    o.device = Device::Cpu;
+    o.ple_device = PleDevice::Host;
+    o.load = LoadOptions {
+        model_dir: r.join("models/tiny"),
+        quant: Quant::Bf16,
+        ple_quant: None,
+        ple_cache: None,
+        max_batch_tokens: batch_tokens,
+        num_slots: num_seqs,
+        max_seq_len: 128,
+        kv_block_size: 16,
+        num_blocks: 128,
+        verbose: false,
+    };
+    let (model, geom) = load_model(&o).expect("load");
+    let tok = Arc::new(tokenizer::load(&r.join("models/tiny")).expect("tokenizer"));
+    let cfg = EngineConfig {
+        max_batch_tokens: batch_tokens,
+        max_num_seqs: num_seqs,
+        max_prefill_chunk: 64,
+        max_seq_len: 128,
+        seed: 42,
+        stop: vec![],
+    };
+    (Engine::new(model, tok, cfg), geom)
+}
+
+fn greedy_req(prompt: Vec<u32>, max_new: usize, eos: Vec<u32>) -> GenerateRequest {
+    let mut p = SampleParams::default();
+    p.temperature = 0.0;
+    GenerateRequest {
+        prompt_tokens: prompt,
+        max_new_tokens: max_new,
+        sampling: p,
+        stop_ids: vec![],
+        stop_strings: vec![],
+        eos_ids: eos,
+        ignore_eos: true,
+    }
+}
+
+#[test]
+fn engine_greedy_matches_reference() {
+    let ref_path = root().join("python/out/ref.json");
+    if !ref_path.exists() || !root().join("models/tiny/model.safetensors").exists() {
+        eprintln!("skipping: reference/tiny model missing");
+        return;
+    }
+    let refj: serde_json::Value = serde_json::from_slice(&std::fs::read(&ref_path).unwrap()).unwrap();
+    let prompt: Vec<u32> = refj["prompt_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let ref_greedy: Vec<u32> = refj["greedy_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let want: Vec<String> = ref_greedy[prompt.len()..].iter().map(|v| v.to_string()).collect();
+
+    let (mut eng, geom) = engine(2, 64);
+    // Use the token ids directly as "text" so we can compare ids without a real
+    // tokenizer round-trip; start from the full greedy sequence prefix.
+    // Instead of decoding text we compare the number of generated tokens and the
+    // decoded text from the checkpoint tokenizer.
+    let req = greedy_req(prompt.clone(), want.len(), geom.eos_token_ids.clone());
+    let (text, np, ng) = eng.generate_blocking(req).expect("generate");
+    eprintln!("generated {ng} tokens for {np} prompt tokens: {:?}", &text[..text.len().min(80)]);
+    assert_eq!(ng, want.len());
+    // The reference continuation decoded with the same tokenizer must match.
+    let tok = tokenizer::load(&root().join("models/tiny")).unwrap();
+    let expect = tok.decode(&ref_greedy[prompt.len()..], true);
+    assert_eq!(text, expect, "greedy continuation text mismatch");
+}
+
+#[test]
+fn engine_batches_two_sequences() {
+    if !root().join("models/tiny/model.safetensors").exists() {
+        eprintln!("skipping");
+        return;
+    }
+    let (mut eng, geom) = engine(4, 64);
+    let p1: Vec<u32> = vec![40, 1183, 264, 1407];
+    let p2: Vec<u32> = vec![100, 200, 300, 400, 500, 600];
+    let eos = geom.eos_token_ids.clone();
+    let (mut eng_single, _) = engine(1, 64);
+    let expect1 = eng_single.generate_blocking(greedy_req(p1.clone(), 6, eos.clone())).unwrap();
+    let expect2 = eng_single.generate_blocking(greedy_req(p2.clone(), 6, eos.clone())).unwrap();
+
+    // Concurrent: both requests in flight, batched together.
+    let out = Arc::new(parking_lot::Mutex::new(Vec::<(u64, String, usize)>::new()));
+    for (i, p) in [p1.clone(), p2.clone()].into_iter().enumerate() {
+        let sink_out = out.clone();
+        let sink: octallm_engine::engine::EventSink = Box::new(move |ev| {
+            if let octallm_engine::Event::Done { text, num_gen_tokens, .. } = ev {
+                sink_out.lock().push((i as u64, text, num_gen_tokens));
+            }
+        });
+        eng.add_request(greedy_req(p, 6, eos.clone()), sink).unwrap();
+    }
+    let mut steps = 0;
+    while eng.has_work() && steps < 10_000 {
+        eng.step().unwrap();
+        steps += 1;
+    }
+    let results = out.lock().clone();
+    assert_eq!(results.len(), 2, "both requests must finish");
+    let r0 = results.iter().find(|r| r.0 == 0).unwrap();
+    let r1 = results.iter().find(|r| r.0 == 1).unwrap();
+    assert_eq!(r0.1, expect1.0, "batched seq 0 must match the single-sequence run");
+    assert_eq!(r1.1, expect2.0, "batched seq 1 must match the single-sequence run");
+    eprintln!("batched run matched single-sequence results in {steps} steps");
+}

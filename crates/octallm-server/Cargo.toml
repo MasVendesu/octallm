@@ -1,0 +1,31 @@
+[package]
+name = "octallm-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "octallm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+octallm-core.workspace = true
+octallm-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+
+axum = "0.8"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+# CUDA support is on by default: the kernels ship as pre-compiled PTX, so this
+# needs no CUDA toolkit at build time and the CPU path still works without a GPU.
+default = ["cuda"]
+cuda = ["octallm-engine/cuda"]

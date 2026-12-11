@@ -1,0 +1,66 @@
+{%- if messages[0]['role'] == 'system' -%}
+<|im_start|>system
+{{ messages[0]['content'] }}
+{%- set start_idx = 1 -%}
+{%- else -%}
+<|im_start|>system
+Reasoning effort is set to high.
+{%- set start_idx = 0 -%}
+{%- endif -%}
+{%- if tools %}
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{%- for tool in tools %}
+{{ tool | tojson }}
+{%- endfor %}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call>
+{%- endif -%}<|im_end|>
+{%- for message in messages[start_idx:] %}
+{%- if message['role'] == 'tool' %}
+<|im_start|>tool
+{{ message['content'] }}
+<|im_end|>
+{%- elif message['role'] == 'assistant' %}
+<|im_start|>assistant
+{%- if message.get('content') %}{{ message['content'] }}{% endif %}
+{%- if message.get('tool_calls') %}
+{%- for tc in message['tool_calls'] %}
+{%- set fn = tc['function'] if 'function' in tc else tc %}
+<tool_call>
+<function={{ fn['name'] }}>
+{%- if fn['arguments'] is mapping %}
+{%- for k, v in fn['arguments'].items() %}
+<parameter={{ k }}>
+{{ v if v is string else (v | tojson) }}
+</parameter>
+{%- endfor %}
+{%- else %}
+{{ fn['arguments'] }}
+{%- endif %}
+</function>
+</tool_call>
+{%- endfor %}
+{%- endif %}<|im_end|>
+{%- else %}
+<|im_start|>{{ message['role'] }}
+{{ message['content'] }}<|im_end|>
+{%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+<|im_start|>assistant
+<think>
+{%- endif %}

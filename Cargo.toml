@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/octallm-core",
+    "crates/octallm-engine",
+    "crates/octallm-server",
+    "tools/tiny-model",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+half = { version = "2", features = ["bytemuck"] }
+libloading = "0.8"
+memmap2 = "0.9"
+parking_lot = "0.12"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tokenizers = { version = "0.23", default-features = false, features = ["onig", "fancy-regex"] }
+
+octallm-core = { path = "crates/octallm-core" }
+octallm-engine = { path = "crates/octallm-engine" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,31 @@
+[package]
+name = "octallm-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+libloading.workspace = true
+memmap2.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+octallm-core.workspace = true
+
+[features]
+default = []
+# Compiles the CUDA driver/PTX backend (kernels are JIT-compiled at runtime, no
+# CUDA toolkit is needed at build time).
+cuda = []
+
+[dev-dependencies]
+serde_json.workspace = true
+
+parking_lot.workspace = true
+tokenizers.workspace = true
