@@ -25,7 +25,7 @@ startup.
 | Qwen4-MoE text tower (Gated DeltaNet, QSA indexer, hyper-connections, PLE, MoE, MTP-ignored) | implemented |
 | Numerical parity vs. official `transformers` implementation | **verified**: logits ≤ 6e-7, greedy 16/16 exact, KV-cache decode exact, long-context sparse selection exact |
 | CPU reference backend (f32) | verified, used by tests and as a fallback |
-| CUDA backend (int4/int8/bf16, paged KV, grouped MoE, QSA) | implemented; **run `cargo test --features cuda --test cuda_selftest` on your GPU** |
+| CUDA backend (int4/int8/bf16, paged KV, grouped MoE, QSA) | implemented; kernels compile for sm_86/90/120 and all 59 launch sites are statically checked against the PTX. **Run the layer-by-layer CPU↔GPU self-test on your GPU before serving.** |
 | Quantized cache (`octallm quantize`) | verified on the tiny test model |
 | OpenAI server (`/v1/chat/completions`, `/v1/completions`, streaming SSE) | implemented (see `octallm serve --help`) |
 | Vision tower | not implemented (text-only; the checkpoint's vision weights are ignored) |
@@ -170,6 +170,20 @@ tools/tiny-model        generates a tiny random checkpoint for tests
 python/                 reference harness (runs official transformers on the tiny model)
 docs/                   architecture, quantization, performance, validation
 ```
+
+## What is verified, and what is not
+
+Verified here (no GPU required): the complete model graph matches the official
+`transformers` implementation numerically (logits ≤ 6e-7, greedy 16/16 token match,
+KV/recurrent-state carry-over, long-context QSA selection), the scheduler/batching
+is batch-invariant, the quantized-cache path loads and matches the bf16 reference,
+the CLI/server work end-to-end on the tiny checkpoint (chat, streaming, metrics,
+auth), and every CUDA kernel argument list matches its kernel signature.
+
+Not verified here (needs your GPU): actual execution of the CUDA kernels. The
+self-test in `docs/GPU_CHECKLIST.md` compares all 4 layer outputs of the tiny model
+CPU↔GPU, so any kernel bug is caught within a minute. Please run it first and send
+the output if something diverges.
 
 ## Validation
 
