@@ -178,6 +178,9 @@ pub struct CacheLayout {
     pub dtype: DType,
     pub kv_dtype: DType,
     pub state_dtype: DType,
+    /// store KV pages and indexer compressed keys as int8 (halves KV traffic and
+    /// memory; ~0.2 % per-element error, standard practice for long-context serving)
+    pub kv_i8: bool,
 }
 
 impl CacheLayout {

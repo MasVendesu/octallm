@@ -172,6 +172,7 @@ pub fn cache_layout(g: &TextGeometry, opts: &LoadOptions) -> CacheLayout {
         dtype: DType::F32,
         kv_dtype: DType::F32,
         state_dtype: DType::F32,
+        kv_i8: opts.kv_i8,
     }
 }
 
@@ -229,6 +230,8 @@ pub fn load_model(opts: &ModelLoadOptions) -> Result<(Model, TextGeometry)> {
     layout.dtype = backend.dtype();
     layout.kv_dtype = backend.dtype();
     layout.state_dtype = DType::F32;
+    // The CPU reference always keeps an exact f32 KV cache.
+    layout.kv_i8 = opts.load.kv_i8 && matches!(opts.device, Device::Cuda(_));
 
     // ---- weights ----
     let weights = if let Some(cache) = find_weights_cache(dir) {

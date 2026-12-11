@@ -35,6 +35,12 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float warp_reduce_max(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    return v;
+}
+
 // Block-wide sum: warp-reduce, one atomic per warp into a pre-zeroed shared slot.
 __device__ __forceinline__ void block_reduce_atomic(float local, float* shared, float* out) {
     local = warp_reduce_sum(local);
@@ -694,6 +700,104 @@ extern "C" __global__ void k_kv_append(const bf16* k, const bf16* v, const u32* 
     }
 }
 
+// int8 KV append: one block per (token, kv head); per-row scale = amax/127.
+extern "C" __global__ void k_kv_append_i8(const bf16* k, const bf16* v, const u32* slots, int nkv, int hd,
+                                         signed char* kv_k, signed char* kv_v, float* sk, float* sv, int n) {
+    int t = blockIdx.x;
+    int kvh = blockIdx.y;
+    if (t >= n || kvh >= nkv) return;
+    u32 slot = slots[t];
+    int kv_row = nkv * hd;
+    const bf16* ks = k + (size_t)t * kv_row + kvh * hd;
+    const bf16* vs = v + (size_t)t * kv_row + kvh * hd;
+    __shared__ float sk_amax, sv_amax;
+    if (threadIdx.x == 0) {
+        sk_amax = 0.0f;
+        sv_amax = 0.0f;
+    }
+    __syncthreads();
+    float ka = 0.0f, va = 0.0f;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        ka = fmaxf(ka, fabsf(b2f(ks[i])));
+        va = fmaxf(va, fabsf(b2f(vs[i])));
+    }
+    ka = warp_reduce_max(ka);
+    va = warp_reduce_max(va);
+    if ((threadIdx.x & 31) == 0) {
+        atomicMax((int*)&sk_amax, __float_as_int(ka));
+        atomicMax((int*)&sv_amax, __float_as_int(va));
+    }
+    __syncthreads();
+    float kscale = sk_amax > 0.0f ? sk_amax / 127.0f : 0.0f;
+    float vscale = sv_amax > 0.0f ? sv_amax / 127.0f : 0.0f;
+    if (threadIdx.x == 0) {
+        sk[(size_t)slot * nkv + kvh] = kscale;
+        sv[(size_t)slot * nkv + kvh] = vscale;
+    }
+    signed char* kd = kv_k + (size_t)slot * kv_row + kvh * hd;
+    signed char* vd = kv_v + (size_t)slot * kv_row + kvh * hd;
+    float kinv = kscale > 0.0f ? 1.0f / kscale : 0.0f;
+    float vinv = vscale > 0.0f ? 1.0f / vscale : 0.0f;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        kd[i] = (signed char)__float2int_rn(b2f(ks[i]) * kinv);
+        vd[i] = (signed char)__float2int_rn(b2f(vs[i]) * vinv);
+    }
+}
+
+// int8 attention: same structure as k_attention but K/V are int8 + per-row scales.
+extern "C" __global__ void k_attention_i8(const bf16* q, const signed char* kv_k, const signed char* kv_v,
+                                          const float* sk, const float* sv, const u32* indices,
+                                          const u32* kv_len, const u32* seq_of_token,
+                                          const u32* block_table, int max_blocks, int block_size,
+                                          int nq, int nkv, int hd, int use_index, int nsets,
+                                          float scale, bf16* out) {
+    int t = blockIdx.x;
+    int kvh = blockIdx.y;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int group = nq / nkv;
+    if (warp >= group) return;
+    int qh = kvh * group + warp;
+    const int per_lane = hd / 32;
+    float qreg[8];
+    const bf16* qrow = q + ((size_t)t * nq + qh) * hd;
+    for (int j = 0; j < per_lane; j++) qreg[j] = b2f(qrow[lane + j * 32]);
+    float acc[8];
+    for (int j = 0; j < per_lane; j++) acc[j] = 0.0f;
+    float m = -1e30f, l = 0.0f;
+    int kv_row = nkv * hd;
+    const u32* bt = block_table + (size_t)seq_of_token[t] * max_blocks;
+    int count = use_index ? nsets : (int)kv_len[t];
+    for (int ii = 0; ii < count; ii++) {
+        u32 slot;
+        if (use_index) {
+            slot = indices[(size_t)t * nsets + ii];
+            if (slot == 0xFFFFFFFFu) continue;
+        } else {
+            int p = ii;
+            int block = (int)bt[p / block_size];
+            slot = (u32)block * (u32)block_size + (u32)(p % block_size);
+        }
+        int si = (int)slot * nkv + kvh;
+        float ksc = sk[si], vsc = sv[si];
+        const signed char* krow = kv_k + (size_t)slot * kv_row + kvh * hd;
+        float s = 0.0f;
+        for (int j = 0; j < per_lane; j++) s += qreg[j] * ((float)krow[lane + j * 32] * ksc);
+        s = warp_reduce_sum(s);
+        s = __shfl_sync(0xffffffffu, s, 0);
+        s *= scale;
+        float m_new = fmaxf(m, s);
+        float corr = __expf(m - m_new);
+        float p = __expf(s - m_new);
+        l = l * corr + p;
+        const signed char* vrow = kv_v + (size_t)slot * kv_row + kvh * hd;
+        for (int j = 0; j < per_lane; j++) acc[j] = acc[j] * corr + p * ((float)vrow[lane + j * 32] * vsc);
+        m = m_new;
+    }
+    float inv = 1.0f / l;
+    bf16* orow = out + ((size_t)t * nq + qh) * hd;
+    for (int j = 0; j < per_lane; j++) orow[lane + j * 32] = f2b(acc[j] * inv);
+}
+
 // Indexer q: per-head RMSNorm + partial RoPE; also emits the raw (pre-norm) keys
 // used for pooling.
 extern "C" __global__ void k_indexer_q(const bf16* qk, const bf16* qn_w, const float* cos, const float* sin,
@@ -735,12 +839,14 @@ extern "C" __global__ void k_indexer_q(const bf16* qk, const bf16* qn_w, const f
 
 // Indexer pooling: for each sequence walk the new tokens, append the raw key +
 // cos/sin to the group tail and, when the group completes, mean-pool it, apply
-// k_layernorm and RoPE with the group-start angles, then store the compressed key.
+// k_layernorm and RoPE with the group-start angles, then store the compressed key
+// (bf16, or int8 with a per-group scale when `is_i8`).
 extern "C" __global__ void k_indexer_pool(const bf16* raw_k, const float* cos, const float* sin,
                                           const u32* __restrict__ seq_offsets, const u32* counts,
                                           int ihd, int gs, int half, float eps, const bf16* kn_w,
                                           bf16* tail_k, float* tail_cos, float* tail_sin, int* tail_len,
-                                          bf16* comp, int* comp_groups, int groups_max, int stride_comp) {
+                                          bf16* comp_bf16, signed char* comp_i8, float* comp_scale,
+                                          int* comp_groups, int is_i8, int groups_max, int stride_comp) {
     int seq = blockIdx.x;
     int cnt = (int)counts[seq];
     if (cnt <= 0) return;
@@ -748,7 +854,9 @@ extern "C" __global__ void k_indexer_pool(const bf16* raw_k, const float* cos, c
     bf16* tk = tail_k + (size_t)seq * gs * ihd;
     float* tc = tail_cos + (size_t)seq * gs * half;
     float* ts = tail_sin + (size_t)seq * gs * half;
-    bf16* cp = comp + (size_t)seq * stride_comp;
+    bf16* cp = comp_bf16 + (size_t)seq * stride_comp;
+    signed char* cp8 = comp_i8 + (size_t)seq * stride_comp;
+    float* cps = comp_scale + (size_t)seq * groups_max;
     int tl = tail_len[seq];
     for (int ti = 0; ti < cnt; ti++) {
         int t = start + ti;
@@ -762,40 +870,52 @@ extern "C" __global__ void k_indexer_pool(const bf16* raw_k, const float* cos, c
         __syncthreads();
         if (tl == gs) {
             int g = comp_groups[seq];
-            if (g < groups_max) {
-                bf16* dst = cp + (size_t)g * ihd;
-                for (int i = threadIdx.x; i < ihd; i += blockDim.x) {
-                    float acc = 0.0f;
-                    for (int j = 0; j < gs; j++) acc += b2f(tk[j * ihd + i]);
-                    dst[i] = f2b(acc / (float)gs);
-                }
-                __syncthreads();
-                // k_layernorm over the pooled vector
-                __shared__ float ssum;
-                if (threadIdx.x == 0) ssum = 0.0f;
-                __syncthreads();
-                float local = 0.0f;
-                for (int i = threadIdx.x; i < ihd; i += blockDim.x) {
-                    float v = b2f(dst[i]);
-                    local += v * v;
-                }
-                local = warp_reduce_sum(local);
-                if ((threadIdx.x & 31) == 0) atomicAdd(&ssum, local);
-                __syncthreads();
-                float scale = rsqrtf(ssum / (float)ihd + eps);
-                for (int i = threadIdx.x; i < ihd; i += blockDim.x)
-                    dst[i] = f2b(b2f(dst[i]) * scale * (b2f(kn_w[i]) + 1.0f));
-                __syncthreads();
-                // RoPE with the group-start angles
-                for (int i = threadIdx.x; i < half; i += blockDim.x) {
-                    float c = tc[i], s = ts[i];
-                    float x1 = b2f(dst[i]), x2 = b2f(dst[i + half]);
-                    dst[i] = f2b(x1 * c - x2 * s);
-                    dst[i + half] = f2b(x2 * c + x1 * s);
-                }
-                __syncthreads();
-                if (threadIdx.x == 0) comp_groups[seq] = g + 1;
+            __shared__ float ssum;
+            if (threadIdx.x == 0) ssum = 0.0f;
+            __syncthreads();
+            // pooled value in shared memory (ihd <= 128)
+            extern __shared__ float pooled[];
+            for (int i = threadIdx.x; i < ihd; i += blockDim.x) {
+                float acc = 0.0f;
+                for (int j = 0; j < gs; j++) acc += b2f(tk[j * ihd + i]);
+                pooled[i] = acc / (float)gs;
             }
+            __syncthreads();
+            float local = 0.0f;
+            for (int i = threadIdx.x; i < ihd; i += blockDim.x) local += pooled[i] * pooled[i];
+            local = warp_reduce_sum(local);
+            if ((threadIdx.x & 31) == 0) atomicAdd(&ssum, local);
+            __syncthreads();
+            float scale = rsqrtf(ssum / (float)ihd + eps);
+            for (int i = threadIdx.x; i < ihd; i += blockDim.x)
+                pooled[i] = pooled[i] * scale * (b2f(kn_w[i]) + 1.0f);
+            __syncthreads();
+            for (int i = threadIdx.x; i < half; i += blockDim.x) {
+                float c = tc[i], s = ts[i];
+                float x1 = pooled[i], x2 = pooled[i + half];
+                pooled[i] = x1 * c - x2 * s;
+                pooled[i + half] = x2 * c + x1 * s;
+            }
+            __syncthreads();
+            if (is_i8 && g < groups_max) {
+                __shared__ float amax;
+                if (threadIdx.x == 0) amax = 0.0f;
+                __syncthreads();
+                float a = 0.0f;
+                for (int i = threadIdx.x; i < ihd; i += blockDim.x) a = fmaxf(a, fabsf(pooled[i]));
+                a = warp_reduce_max(a);
+                if ((threadIdx.x & 31) == 0) atomicMax((int*)&amax, __float_as_int(a));
+                __syncthreads();
+                float qs = amax > 0.0f ? amax / 127.0f : 0.0f;
+                float inv = qs > 0.0f ? 1.0f / qs : 0.0f;
+                for (int i = threadIdx.x; i < ihd; i += blockDim.x)
+                    cp8[(size_t)g * ihd + i] = (signed char)__float2int_rn(pooled[i] * inv);
+                if (threadIdx.x == 0) cps[g] = qs;
+            } else if (!is_i8 && g < groups_max) {
+                for (int i = threadIdx.x; i < ihd; i += blockDim.x) cp[(size_t)g * ihd + i] = f2b(pooled[i]);
+            }
+            if (threadIdx.x == 0 && g < groups_max) comp_groups[seq] = g + 1;
+            __syncthreads();
             tl = 0;
             __syncthreads();
         }
@@ -806,28 +926,41 @@ extern "C" __global__ void k_indexer_pool(const bf16* raw_k, const float* cos, c
 // Indexer scores (tiled): grid = (queries_in_tile, group_chunks). Each block scores
 // up to 4096 compressed groups for `q_tile` queries, one thread per group.
 // score[t, g] = sum_h relu(dot(q_h, comp_g)) / sqrt(ihd); groups that are not
-// complete at this token's position are -inf.
-extern "C" __global__ void k_indexer_scores(const bf16* q_idx, const bf16* comp,
-                                            const u32* complete_groups, int nh, int ihd, int q_tile,
-                                            int g_count, float* scores, int score_stride) {
+// complete at this token's position are -inf. Compressed keys live per sequence
+// slot and may be bf16 or int8 (with a per-group scale).
+extern "C" __global__ void k_indexer_scores(const bf16* q_idx, const bf16* comp_bf16,
+                                            const signed char* comp_i8, const float* comp_scale,
+                                            const u32* seq_of_token, int stride_comp, int groups_max,
+                                            int is_i8, const u32* complete_groups, int nh, int ihd,
+                                            int q_tile, int g_count, float* scores, int score_stride) {
     int t = blockIdx.x;
     int chunk = blockIdx.y;
     if (t >= q_tile) return;
     int start = chunk * 4096;
     int end = min(start + 4096, g_count);
     int cg = (int)complete_groups[t];
+    u32 seq = seq_of_token[t];
+    const bf16* kb = comp_bf16 + (size_t)seq * stride_comp;
+    const signed char* k8 = comp_i8 + (size_t)seq * stride_comp;
+    const float* kscale = comp_scale + (size_t)seq * groups_max;
     float inv = rsqrtf((float)ihd);
     for (int g = start + threadIdx.x; g < end; g += blockDim.x) {
         if (g >= cg) {
             scores[(size_t)t * score_stride + g] = -1e30f;
             continue;
         }
-        const bf16* kg = comp + (size_t)g * ihd;
         float acc = 0.0f;
         for (int hh = 0; hh < nh; hh++) {
             const bf16* qh = q_idx + ((size_t)t * nh + hh) * ihd;
             float local = 0.0f;
-            for (int i = 0; i < ihd; i++) local += b2f(qh[i]) * b2f(kg[i]);
+            if (is_i8) {
+                const signed char* kg = k8 + (size_t)g * ihd;
+                float s = kscale[g];
+                for (int i = 0; i < ihd; i++) local += b2f(qh[i]) * ((float)kg[i] * s);
+            } else {
+                const bf16* kg = kb + (size_t)g * ihd;
+                for (int i = 0; i < ihd; i++) local += b2f(qh[i]) * b2f(kg[i]);
+            }
             acc += local > 0.0f ? local : 0.0f;
         }
         scores[(size_t)t * score_stride + g] = acc * inv;

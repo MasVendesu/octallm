@@ -35,6 +35,7 @@ fn make_opts(device: Device, quant: Quant) -> ModelLoadOptions {
         max_seq_len: 128,
         kv_block_size: 16,
         num_blocks: 64,
+        kv_i8: false,
         verbose: false,
     };
     o

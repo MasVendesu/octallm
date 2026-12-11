@@ -191,6 +191,8 @@ pub struct LoadOptions {
     pub max_seq_len: usize,
     pub kv_block_size: usize,
     pub num_blocks: usize,
+    /// int8 KV cache + int8 indexer keys (default: on for CUDA, always f32 on CPU)
+    pub kv_i8: bool,
     pub verbose: bool,
 }
 
@@ -206,6 +208,7 @@ impl Default for LoadOptions {
             max_seq_len: 8192,
             kv_block_size: 16,
             num_blocks: 2048,
+            kv_i8: false,
             verbose: true,
         }
     }

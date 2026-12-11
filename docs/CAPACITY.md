@@ -5,11 +5,15 @@ RTX PRO 6000 (96 GB). All numbers assume the text tower and Q4 weights unless no
 
 ## Per-token memory (the thing that limits concurrency)
 
-| Component | Bytes per context token | Notes |
+| Component | bf16 KV (`--kv-dtype bf16`) | int8 KV (`--kv-dtype int8`, default) |
 |---|---|---|
-| KV pages (10 `indexed_attention` layers) | **20 KB** | `10 layers × 2 kv heads × 256 head_dim × 2 B (bf16) × 2 (K+V)` |
-| Indexer compressed keys | **0.64 KB** | 1 group / 4 tokens × 128 × 2 B × 10 layers |
-| **KV total** | **≈ 20.6 KB/token** | |
+| KV pages (10 `indexed_attention` layers) | 20 KB/token | **10 KB/token** |
+| Indexer compressed keys | 0.64 KB/token | **0.32 KB/token** |
+| **KV total** | **≈ 20.6 KB/token** | **≈ 10.3 KB/token** |
+
+int8 KV stores K/V and the indexer keys as one byte per value with a per-row
+(per KV head) or per-group scale — the same trade-off vLLM makes with fp8 KV, and
+essentially free in quality for attention (softmax washes out 0.2 % element noise).
 
 The 30 GatedDeltaNet layers are **O(1)**: a fixed `32×128×128` fp32 state per layer
 = **62.9 MB per sequence**, independent of context length. That is the architectural
@@ -27,13 +31,17 @@ Plus, once per model:
 max_context_tokens ≈ (VRAM − weights − activations − 63 MB × slots) / 20.6 KB
 ```
 
-| Scenario | KV+indexer | Weights Q4 | Total | Fits 96 GB? |
+| Scenario | KV+indexer int8 | Weights Q4 | Total | Fits 96 GB? |
 |---|---|---|---|---|
-| 1 request × 1 M in + 128 K out (1.13 M ctx) | 23.3 GB | 28 GB | ≈ 53 GB | ✅ comfortably |
-| 2 requests × 1.13 M ctx | 46.6 GB | 28 GB | ≈ 79 GB | ✅ tight |
-| 3 requests × 1.13 M ctx | 70 GB | 28 GB | ≈ 102 GB | ❌ |
-| 4 × 700 K ctx | 58 GB | 28 GB | ≈ 90 GB | ✅ tight |
-| 16 × 700 K ctx | 232 GB | 28 GB | — | ❌ **needs 4 GPUs** |
+| 1 × (1 M in + 128 K out = 1.13 M ctx) | 12.2 GB | 28 GB | ≈ 42 GB | ✅ comfortable |
+| 2 × 1.13 M ctx | 24.4 GB | 28 GB | ≈ 54 GB | ✅ |
+| 3 × 1.13 M ctx | 36.6 GB | 28 GB | ≈ 67 GB | ✅ |
+| 4 × 1.13 M ctx | 48.8 GB | 28 GB | ≈ 79 GB | ✅ tight |
+| 5 × 1.13 M ctx | 61 GB | 28 GB | ≈ 91 GB | ⚠ borderline |
+| 4 × 700 K ctx | 30 GB | 28 GB | ≈ 60 GB | ✅ |
+| 16 × 700 K ctx | 122 GB | 28 GB | — | ❌ still needs ≥2 GPUs |
+
+(For comparison, with bf16 KV: 1 × 1.13 M ≈ 53 GB, 2 ≈ 79 GB, 3 > 96 GB.)
 
 So **16 concurrent 700 K-token requests cannot fit on one 96 GB GPU with bf16 KV** —
 the KV cache alone is 232 GB. One 96 GB card holds 3–4 such requests at Q4.
@@ -63,26 +71,27 @@ Prefill FLOPs ≈ `2 × 2.6 G MACs × tokens` (lm_head runs only on the last row
 Prefill is dominated by the int4 dequantise + FMA path. Tensor-core GEMM kernels
 (bf16 `mma.sync`, or int4 `dp4a`/`dp2a`) would cut this 2–4× — next on the roadmap.
 
-### Decode at 1.1 M context (batch 1)
+### Decode at 1.1 M context
 
-| Component | Traffic per token |
-|---|---|
-| active weights (Q4) | 1.6 GB |
-| indexer scoring over all compressed groups (283 K) | 0.73 GB |
-| selected attention (2048 slots × 10 layers) | 0.04 GB |
-| **total** | **≈ 2.4 GB** |
+| Component | bf16 KV | int8 KV |
+|---|---|---|
+| active weights (Q4) | 1.6 GB | 1.6 GB |
+| indexer scan (283 K groups) | 0.73 GB | 0.37 GB |
+| selected attention (2048 slots × 10 layers) | 0.04 GB | 0.02 GB |
+| **per token, 1 sequence** | **≈2.4 GB** | **≈2.0 GB** |
+| 1 seq: theoretical / realistic | 1.3 ms → 770 / 350–500 tok/s | 1.1 ms → 900 / 450–600 tok/s |
+| 4 seqs: theoretical / realistic | 14.9 GB/step → 2.1 k / ~1.2 k tok/s | 11.7 GB/step → **2.7 k / ~1.5–1.8 k tok/s** |
 
-→ ≈1.3 ms/token theoretical (1.8 TB/s), **≈ 350–500 tok/s** realistic, i.e. a
-128 K-token answer in **4–6 minutes**. Decode cost stays flat in context length up to
-the indexer scan; it is dominated by weight streaming, not by the 1 M history.
+int8 KV is what makes **peak ≈1.5 k tok/s at 1 M context** reachable: it halves the
+per-token KV traffic *and* allows 4 concurrent 1 M requests instead of 2.
 
 ### End-to-end expectation, one request, 1 M in / 128 K out, Q4
 
 | Phase | Time |
 |---|---|
 | prefill 1 M (chunk 4096) | 4–8 min |
-| decode 128 K @ ~400 tok/s | 5–6 min |
-| **total** | **≈ 10–15 min** |
+| decode 128 K @ ~450–600 tok/s (int8 KV) | 4–5 min |
+| **total** | **≈ 9–13 min** |
 
 ## Recommended flags
 
@@ -91,7 +100,7 @@ the indexer scan; it is dominated by weight streaming, not by the 1 M history.
 ```bash
 octallm serve --model <dir> --device cuda --quant q4 --ple-quant q4 --ple-device device \
   --max-num-seqs 1 --max-batch-tokens 8192 --max-prefill-chunk 4096 \
-  --max-seq-len 1131072 --num-blocks 72000
+  --max-seq-len 1131072 --num-blocks 72000 --kv-dtype int8
 ```
 
 **High concurrency with long prompts (e.g. 4 × 700 K):**
@@ -114,10 +123,11 @@ octallm serve ... --max-num-seqs 16 --max-batch-tokens 4096 --max-prefill-chunk 
 
 | Requirement | 16 × 700 K |
 |---|---|
+| KV cache (int8) | 122 GB |
 | KV cache (bf16) | 232 GB |
 | weights Q4 (shared) | 28 GB |
-| minimum VRAM | ≈ 262 GB |
-| GPUs needed (96 GB each) | **≥ 3, realistically 4** |
+| minimum VRAM (int8) | ≈ 153 GB |
+| GPUs needed (96 GB each) | **2 (int8 KV) / 3–4 (bf16)** |
 
 Tensor parallelism / multi-GPU is not implemented (single-column design target).
 For that scale you would need either multiple cards with tensor-parallel decoding, or

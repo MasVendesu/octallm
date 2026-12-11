@@ -27,6 +27,7 @@ fn engine(num_seqs: usize, batch_tokens: usize) -> (Engine, octallm_core::config
         max_seq_len: 128,
         kv_block_size: 16,
         num_blocks: 128,
+        kv_i8: false,
         verbose: false,
     };
     let (model, geom) = load_model(&o).expect("load");

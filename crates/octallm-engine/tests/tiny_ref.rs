@@ -54,6 +54,7 @@ fn load_tiny() -> (octallm_engine::Model, octallm_core::config::TextGeometry) {
         max_seq_len: 128,
         kv_block_size: 16,
         num_blocks: 64,
+        kv_i8: false,
         verbose: false,
     };
     load_model(&opts).expect("load tiny model")

@@ -23,6 +23,7 @@ fn opts(model_dir: PathBuf, quant: Quant) -> ModelLoadOptions {
         max_seq_len: 128,
         kv_block_size: 16,
         num_blocks: 64,
+        kv_i8: false,
         verbose: false,
     };
     o

@@ -36,6 +36,7 @@ pub struct LoadSpec<'a> {
     pub device: &'a str,
     pub quant: &'a str,
     pub ple_device: &'a str,
+    pub kv_dtype: &'a str,
     pub num_slots: usize,
     pub max_batch_tokens: usize,
     pub max_seq_len: usize,
@@ -60,6 +61,11 @@ pub fn load_engine_parts(spec: &LoadSpec<'_>) -> Result<EngineParts> {
 
     let device = parse_device(spec.device)?;
     let ple_device = parse_ple_device(spec.ple_device)?;
+    let kv_i8 = match spec.kv_dtype {
+        "int8" | "i8" => true,
+        "bf16" | "auto" => false,
+        other => anyhow::bail!("unknown --kv-dtype {other} (use bf16 or int8)"),
+    };
     let quant = parse_quant(spec.quant)?;
 
     tracing::info!(
@@ -81,6 +87,7 @@ pub fn load_engine_parts(spec: &LoadSpec<'_>) -> Result<EngineParts> {
         max_seq_len: spec.max_seq_len,
         kv_block_size: 16,
         num_blocks: spec.num_blocks,
+        kv_i8,
         verbose: spec.verbose,
     };
     let (model, geom) = octallm_engine::load_model(&ModelLoadOptions { load, device, ple_device })?;
@@ -228,6 +235,10 @@ pub struct ModelArgs {
     /// Where the n-gram (PLE) table lives: host or device.
     #[arg(long, default_value = "host")]
     pub ple_device: String,
+    /// KV-cache / indexer-key precision: bf16 or int8. int8 halves long-context
+    /// KV traffic and memory (≈0.2% per-element error).
+    #[arg(long, default_value = "int8")]
+    pub kv_dtype: String,
 }
 
 impl ModelArgs {
@@ -241,6 +252,7 @@ impl ModelArgs {
             device: self.device.as_str(),
             quant: self.quant.as_str(),
             ple_device: self.ple_device.as_str(),
+            kv_dtype: self.kv_dtype.as_str(),
             num_slots: cfg.num_slots,
             max_batch_tokens: cfg.max_batch_tokens,
             max_seq_len: cfg.max_seq_len,
