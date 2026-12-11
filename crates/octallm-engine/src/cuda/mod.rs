@@ -1841,6 +1841,14 @@ impl Backend for CudaBackend {
         let _ = self.stream.sync();
     }
 
+    fn attach_thread(&self) {
+        // SAFETY: the primary context was retained at device open and is valid for
+        // the whole process lifetime.
+        unsafe {
+            let _ = (self.dev.driver.cuCtxSetCurrent)(self.dev.ctx);
+        }
+    }
+
     fn free_memory(&self) -> u64 {
         self.dev.free_mem().unwrap_or(0) as u64
     }

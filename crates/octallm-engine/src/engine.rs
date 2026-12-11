@@ -383,6 +383,7 @@ impl Engine {
 
     /// One scheduling step. Returns the number of tokens in the batch.
     pub fn step(&mut self) -> Result<usize> {
+        self.model.backend.attach_thread();
         self.reap_cancelled();
         let (chunks, waiting) = self.plan();
         self.waiting = waiting;

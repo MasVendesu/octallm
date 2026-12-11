@@ -503,6 +503,9 @@ pub trait Backend: Send {
 
     // ---------------- misc ----------------
     fn sync(&self) {}
+    /// Make the device context current on the calling thread (CUDA contexts are
+    /// thread-affine; the engine worker runs on its own thread).
+    fn attach_thread(&self) {}
     fn device_memory_used(&self) -> u64 {
         0
     }

@@ -40,6 +40,8 @@ pub fn spawn(
 }
 
 fn run(engine: &mut Engine, rx: Receiver<WorkerMsg>, metrics: &Arc<Mutex<Metrics>>) {
+    // CUDA contexts are thread-affine: bind the model's context to this thread.
+    engine.model.backend.attach_thread();
     tracing::info!("engine worker started (backend {})", engine.model.backend_name());
     let mut shutting_down = false;
     loop {
