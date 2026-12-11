@@ -54,6 +54,7 @@ fn greedy_req(prompt: Vec<u32>, max_new: usize, eos: Vec<u32>) -> GenerateReques
         stop_strings: vec![],
         eos_ids: eos,
         ignore_eos: true,
+        cancel: None,
     }
 }
 
@@ -181,4 +182,36 @@ fn large_prefill_chunk_allocates() {
         assert!(v[0].is_finite(), "logits not finite");
         eprintln!("chunk {chunk}: forward OK, top1 = {}", v[0]);
     }
+}
+
+/// A cancelled request (client disconnected) must stop within a step and report
+/// `Abort`, not keep generating.
+#[test]
+fn cancelled_request_stops() {
+    if !root().join("models/tiny/model.safetensors").exists() {
+        eprintln!("skipping");
+        return;
+    }
+    let (mut eng, geom) = engine(2, 64);
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let events = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let ev2 = events.clone();
+    let sink: octallm_engine::engine::EventSink = Box::new(move |ev| ev2.lock().push(ev));
+    let mut req = greedy_req(vec![40, 1183, 264, 1407], 64, geom.eos_token_ids.clone());
+    req.cancel = Some(cancel.clone());
+    eng.add_request(req, sink).unwrap();
+    // one prefill step → one token generated
+    eng.step().unwrap();
+    let before = events.lock().len();
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut steps = 0;
+    while eng.has_work() && steps < 100 {
+        eng.step().unwrap();
+        steps += 1;
+    }
+    assert!(!eng.has_work(), "cancelled request must not keep the engine busy");
+    let evs = events.lock();
+    let aborted = evs.iter().any(|e| matches!(e, octallm_engine::Event::Done { finish_reason, .. } if *finish_reason == octallm_engine::FinishReason::Abort));
+    assert!(aborted, "expected a Done(Abort) event");
+    eprintln!("cancelled after {before} events and {steps} step(s)");
 }
