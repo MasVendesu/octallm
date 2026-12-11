@@ -406,15 +406,17 @@ pub struct Module {
 impl Module {
     pub fn load(dev: &Device, image: &[u8]) -> Result<Module> {
         let mut module: CUmodule = std::ptr::null_mut();
-        let mut opt: [c_int; 1] = [0];
-        // cuModuleLoadDataEx takes `*const c_void`; PTX/cubin data must stay alive during the call.
-        // SAFETY: image is a valid PTX/cubin buffer kept alive for the call.
+        // The driver expects a NUL-terminated image when the input is PTX, and
+        // `numOptions` must be 0 (passing an option without values is an error).
+        let mut image_nul = image.to_vec();
+        image_nul.push(0);
+        // SAFETY: image_nul is a valid PTX/cubin buffer kept alive for the call.
         let res = unsafe {
             (dev.driver.cuModuleLoadDataEx)(
                 &mut module,
-                image.as_ptr() as *const c_void,
-                opt.len() as c_uint,
-                opt.as_mut_ptr(),
+                image_nul.as_ptr() as *const c_void,
+                0,
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
             )
         };
