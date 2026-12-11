@@ -64,9 +64,18 @@ fn run(engine: &mut Engine, rx: Receiver<WorkerMsg>, metrics: &Arc<Mutex<Metrics
         }
 
         if engine.has_work() {
-            if let Err(e) = engine.step() {
-                tracing::error!("engine step failed: {e:#}");
-                engine.abort_all();
+            // A bug in a kernel must not take the whole server down: fail the
+            // in-flight requests and keep serving.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.step())) {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    tracing::error!("engine step failed: {e:#}");
+                    engine.abort_all();
+                }
+                Err(_) => {
+                    tracing::error!("engine step panicked; aborting in-flight requests");
+                    engine.abort_all();
+                }
             }
         } else {
             match rx.recv_timeout(Duration::from_millis(10)) {
@@ -92,10 +101,16 @@ fn run(engine: &mut Engine, rx: Receiver<WorkerMsg>, metrics: &Arc<Mutex<Metrics
     );
 }
 
-fn submit(engine: &mut Engine, request: GenerateRequest, events: EventSender) {
+fn submit(engine: &mut Engine, mut request: GenerateRequest, events: EventSender) {
+    // If the client disconnects, the sink send fails; flip the cancel flag so the
+    // scheduler stops spending GPU time on a request nobody is reading.
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    request.cancel = Some(cancel.clone());
     let sink_tx = events.clone();
     let sink: Box<dyn FnMut(Event) + Send> = Box::new(move |ev: Event| {
-        let _ = sink_tx.send(WorkerEvent::Engine(ev));
+        if sink_tx.send(WorkerEvent::Engine(ev)).is_err() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     });
     if let Err(e) = engine.add_request(request, sink) {
         tracing::warn!("rejecting request: {e:#}");

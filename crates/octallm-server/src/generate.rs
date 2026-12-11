@@ -154,6 +154,7 @@ pub fn run(args: &GenerateArgs, verbose: bool) -> Result<()> {
         stop_strings: Vec::new(),
         eos_ids,
         ignore_eos: args.ignore_eos,
+        cancel: None,
     };
 
     let t0 = Instant::now();

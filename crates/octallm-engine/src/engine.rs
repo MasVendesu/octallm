@@ -52,6 +52,9 @@ pub struct GenerateRequest {
     pub stop_strings: Vec<String>,
     pub eos_ids: Vec<u32>,
     pub ignore_eos: bool,
+    /// Set by the server when the client goes away: the scheduler aborts the
+    /// sequence on the next step instead of generating tokens nobody reads.
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +95,7 @@ struct Seq {
     stop_strings: Vec<String>,
     eos_ids: Vec<u32>,
     ignore_eos: bool,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     rng: Rng,
     counts: HashMap<u32, u32>,
     text: String,
@@ -232,6 +236,7 @@ impl Engine {
             },
             eos_ids: req.eos_ids,
             ignore_eos: req.ignore_eos,
+            cancel: req.cancel,
             rng,
             counts,
             text: String::new(),
@@ -261,6 +266,36 @@ impl Engine {
     fn seq_mut(&mut self, id: u64) -> &mut Seq {
         let s = self.slot_of(id).expect("seq");
         self.seqs[s].as_mut().unwrap()
+    }
+
+    /// Cancels sequences whose client disappeared.
+    fn reap_cancelled(&mut self) {
+        let running = self.running.clone();
+        for id in running {
+            let cancelled = self
+                .seq(id)
+                .cancel
+                .as_ref()
+                .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap_or(false);
+            if cancelled {
+                let seq = self.seq_mut(id);
+                seq.finished = true;
+                let text = seq.text.clone();
+                let (np, ng) = (seq.num_prompt, seq.num_generated);
+                if let Some(mut sink) = seq.sink.take() {
+                    sink(Event::Done {
+                        finish_reason: FinishReason::Abort,
+                        text,
+                        num_prompt_tokens: np,
+                        num_gen_tokens: ng,
+                    });
+                }
+                if self.trace {
+                    tracing::debug!("seq {id} cancelled by client");
+                }
+            }
+        }
     }
 
     /// Plans the chunks for this step.
@@ -348,6 +383,7 @@ impl Engine {
 
     /// One scheduling step. Returns the number of tokens in the batch.
     pub fn step(&mut self) -> Result<usize> {
+        self.reap_cancelled();
         let (chunks, waiting) = self.plan();
         self.waiting = waiting;
         let n = chunks.iter().map(|c| c.count).sum::<usize>();

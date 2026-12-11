@@ -33,8 +33,10 @@ octallm-engine = { path = "crates/octallm-engine" }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
 debug = false
+
+# NOTE: we deliberately keep `panic = "unwind"` (the default) so the server can
+# catch a panic in the engine worker and fail only the in-flight requests.
 
 [profile.dev]
 opt-level = 1

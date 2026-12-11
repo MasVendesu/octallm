@@ -129,6 +129,7 @@ pub fn run(args: &BenchArgs, verbose: bool) -> Result<()> {
         stop_strings: Vec::new(),
         eos_ids: eos_ids.clone(),
         ignore_eos: true,
+        cancel: None,
     };
     let t0 = Instant::now();
     engine.add_request(req, Box::new(|_: Event| {}))?;
@@ -160,6 +161,7 @@ pub fn run(args: &BenchArgs, verbose: bool) -> Result<()> {
             stop_strings: Vec::new(),
             eos_ids: eos_ids.clone(),
             ignore_eos: args.ignore_eos,
+            cancel: None,
         };
         let sink: Box<dyn FnMut(Event) + Send> = Box::new(move |ev: Event| {
             if let Event::Done { num_gen_tokens, .. } = ev {

@@ -205,6 +205,11 @@ cargo test -p octallm-engine --release --features cuda --test cuda_selftest -- -
 
 See [docs/VALIDATION.md](docs/VALIDATION.md) for what each test proves.
 
+## Commercial deployment
+
+For a production checklist (capacity, SLA table, licensing/compliance notes,
+hardening status) see [docs/COMMERCIAL.md](docs/COMMERCIAL.md).
+
 ## Limitations
 
 * Text-only (no image/video input).

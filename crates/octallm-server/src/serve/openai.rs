@@ -411,6 +411,7 @@ fn build_request(
         stop_strings,
         eos_ids: state.tokenizer.eos_ids.clone(),
         ignore_eos,
+        cancel: None,
     })
 }
 
@@ -673,7 +674,21 @@ fn sse_stream(
                 return Some((ok_item(Bytes::from_static(b"data: [DONE]\n\n")), s));
             }
 
-            match s.events.recv().await {
+            // Keep-alive: a 1 M-token prefill can take minutes before the first
+            // token exists. Without a periodic byte, proxies and clients time the
+            // connection out. An SSE comment is ignored by every OpenAI client.
+            let received = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                s.events.recv(),
+            )
+            .await;
+            let received = match received {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some((ok_item(Bytes::from_static(b": keep-alive\n\n")), s));
+                }
+            };
+            match received {
                 Some(WorkerEvent::Engine(Event::Delta { text, .. })) => {
                     let chunk = if s.chat {
                         json!({
