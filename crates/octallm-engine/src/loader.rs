@@ -787,7 +787,9 @@ pub fn quantize_ple_table(
         let b = quantize_from_f32(quant, &f, rows, cols);
         let part_data = rows * row_data;
         data.extend_from_slice(&b[..part_data]);
-        scales.extend_from_slice(&b[part_data..]);
+        // `quantize_from_f32` pads the blob to ALIGN bytes; keep only the real scales.
+        let part_scales = rows * groups * 2;
+        scales.extend_from_slice(&b[part_data..part_data + part_scales]);
         rows_seen += rows;
     }
     if rows_seen != rows_total {
