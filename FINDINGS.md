@@ -61,3 +61,33 @@ Engine dumps: `OCTALLM_DUMP_LAYERS=<dir>` (per-layer hyper state) and
 ### Next concrete step
 Unit-test `k_conv1d_silu` against the CPU `conv1d_silu` on synthetic data (channels=8192,
 k=4, dilation=1, 5 tokens, zero state), and check the state slice offset for state_idx=0 vs 1.
+
+## 2026-12-12: the breakthrough + the last known bug
+
+### FIXED: `Arg::F32` serialised the float *value* as an integer
+```rust
+Arg::F32(v) => (*v as u32 as u64)      // 1e-6 as u32 == 0 !!
+// fixed:
+Arg::F32(v) => (v.to_bits() as u64)
+```
+Every kernel float argument (attention `scale`, RMSNorm `eps`, deltanet `eps`) arrived as 0.
+Consequence: attention output ~0, RMSNorm without eps -> the model emitted random multilingual
+tokens. After the fix the same checkpoint produces coherent English, e.g.
+  "The capital of France is" -> " the average. For the I've a single:root -"
+(not yet "Paris", see below).
+
+### REMAINING: `k_conv1d_silu` state is not persisted
+Direct kernel test (tests/cuda_selftest.rs::cuda_conv1d_matches_cpu) on synthetic data,
+channels=4, k=4, dilation=1, 5 tokens, zero initial state:
+
+  t0: cpu/ref match, gpu match
+  t1: correct 0.0549 | gpu 0.0250  == silu(w3 * x1) exactly
+  t2: correct 0.0824 | gpu 0.0227  == silu(w3 * x2)
+
+=> the GPU kernel sees an all-zero state on every token: the state written at the end of the
+   iteration is not visible to the next iteration (the current tap `w3*x` is applied correctly).
+   Effect on the model: 30 of 40 layers are linear attention, so q/k/v come from a wrong conv
+   output -> quality degrades (plausible words, wrong content).
+Next: instrument the state pointer (print the first 3 values after each token) or write with a
+volatile store to rule out compiler dead-store elimination; check that `state_stride` and the
+`off` byte offset address the same region that is read.
