@@ -701,22 +701,31 @@ extern "C" __global__ void k_conv1d_silu(const bf16* x, const bf16* w, int chann
     if (cnt <= 0) return;
     int need = (k - 1) * dilation;
     int c0 = cb * blockDim.x;
-    bf16* st = state + (size_t)seq * state_stride;
     int ch = c0 + threadIdx.x;
     if (ch >= channels) return;
+
+    // The per-channel state is private to this thread, so keep it in registers:
+    // read once, shift in registers, write once at the end (a global
+    // read-modify-write per token was losing the updates).
+    const int CAP = 16;
+    float st[16];
+    bf16* srow = state + (size_t)seq * state_stride + (size_t)ch * need;
+    for (int i = 0; i < need && i < CAP; i++) st[i] = b2f(srow[i]);
+
     for (int ti = 0; ti < cnt; ti++) {
         int t = start + ti;
         float xv = b2f(x[(size_t)t * channels + ch]);
         float acc = 0.0f;
         for (int j = 0; j < k; j++) {
             int idx = j * dilation;
-            float v = (idx < need) ? b2f(st[ch * need + idx]) : xv;
-            acc += b2f(w[ch * k + j]) * v;
+            float v = (idx < need) ? st[idx] : xv;
+            acc += b2f(w[(size_t)ch * k + j]) * v;
         }
         out[(size_t)t * channels + ch] = f2b(silu_f(acc));
-        for (int i = 0; i < need - 1; i++) st[ch * need + i] = st[ch * need + i + 1];
-        if (need > 0) st[ch * need + need - 1] = xv;
+        for (int i = 0; i < need - 1 && i + 1 < CAP; i++) st[i] = st[i + 1];
+        if (need > 0 && need - 1 < CAP) st[need - 1] = xv;
     }
+    for (int i = 0; i < need && i < CAP; i++) srow[i] = f2b(st[i]);
 }
 
 // ===========================================================================

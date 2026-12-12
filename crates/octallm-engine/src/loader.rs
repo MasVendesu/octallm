@@ -727,6 +727,9 @@ pub fn quantize_checkpoint(
             || name.contains("block_inject")
             || name.contains("shared_expert_gate")
             || name.contains("conv1d")
+            // embeddings and the LM head are the most quantisation-sensitive tensors
+            || name.contains("embed_tokens")
+            || name.ends_with("lm_head.weight")
             || rows * cols <= 16384
         {
             Quant::Bf16
