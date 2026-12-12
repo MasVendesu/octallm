@@ -417,7 +417,14 @@ impl CudaBackend {
         if n == 0 {
             return Ok(());
         }
+        let vec_ok = gs % 32 == 0;
         let name = match (qt, f32out) {
+            (4, false) if vec_ok => {
+                if n >= 8 { "k_gemv_q4_t8" } else { "k_gemv_q4_t1" }
+            }
+            (4, true) if vec_ok => {
+                if n >= 8 { "k_gemv_q4_t8_f32out" } else { "k_gemv_q4_t1_f32out" }
+            }
             (4, false) => "k_gemv_q4",
             (8, false) => "k_gemv_q8",
             (0, false) => "k_gemv_bf16w",
@@ -427,7 +434,9 @@ impl CudaBackend {
             (0, true) => "k_gemv_bf16w_f32out",
             _ => "k_gemv_f32w_f32out",
         };
-        let grid = (((rows + 7) / 8) as u32, ((n + 7) / 8) as u32, 1);
+        // the specialised q4 kernels tile 1 or 8 tokens per block
+        let seq_tile = if name.ends_with("_t1") || name.ends_with("_t1_f32out") { 1 } else { 8 };
+        let grid = (((rows + 7) / 8) as u32, ((n + seq_tile - 1) / seq_tile) as u32, 1);
         self.launch(
             name,
             grid,

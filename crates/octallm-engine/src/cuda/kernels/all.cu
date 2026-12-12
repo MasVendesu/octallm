@@ -1942,3 +1942,94 @@ extern "C" __global__ void k_moe_down_q4v(const unsigned char* W, const bf16* ac
         if (lane == 0) out_part[(size_t)c * h + m] = f2b(acc * wgt);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Vectorised int4 GEMV, specialised per sequence tile.
+//
+// The generic gemv_body() always accumulates MAX_SEQ_TILE (8) tokens, so during
+// single-stream decode it does 8x the useful work, and it dequantises one weight
+// element per lane iteration (issue bound). This version (a) templates the token
+// tile and the K chunk and (b) loads 32 nibbles (one uint4) per lane per step.
+// ---------------------------------------------------------------------------
+template <int OUT_F32, int SEQT, int KC>
+__device__ __forceinline__ void gemv_q4v_body(const unsigned char* W, const bf16* x, void* outv,
+                                              int rows, int cols, int n, int gs, int row_data,
+                                              int groups) {
+    __shared__ bf16 xs[SEQT][KC];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    const int t0 = blockIdx.y * SEQT;
+    const int tn = min(SEQT, n - t0);
+    if (tn <= 0) return;
+    const unsigned char* wrow = nullptr;
+    const bf16* srow = nullptr;
+    if (row < rows) {
+        wrow = W + (size_t)row * row_data;
+        srow = (const bf16*)(W + (size_t)rows * row_data) + (size_t)row * groups;
+    }
+    float acc[SEQT];
+#pragma unroll
+    for (int i = 0; i < SEQT; i++) acc[i] = 0.0f;
+
+    for (int kc = 0; kc < cols; kc += KC) {
+        const int kend = min(KC, cols - kc);
+        for (int idx = threadIdx.x; idx < tn * KC; idx += blockDim.x) {
+            int t = idx / KC;
+            int k = idx - t * KC;
+            xs[t][k] = (k < kend) ? x[(size_t)(t0 + t) * cols + kc + k] : (bf16)0;
+        }
+        __syncthreads();
+        if (row < rows) {
+            float dv[32];
+            // vectorised part: every lane owns 32 consecutive K elements
+            const int nvec = (kend / 1024) * 1024;
+            for (int base = 0; base < nvec; base += 1024) {
+                int k0 = base + lane * 32;
+                const uint4 wv = *(const uint4*)(wrow + ((kc + k0) >> 1));
+                float sc = f16_bits_to_f32_dev(((const unsigned short*)srow)[(kc + k0) / gs]);
+                const unsigned* u = (const unsigned*)&wv;
+#pragma unroll
+                for (int w = 0; w < 4; w++) {
+                    unsigned word = u[w];
+#pragma unroll
+                    for (int i = 0; i < 8; i++)
+                        dv[w * 8 + i] = (float)((int)((word >> (4 * i)) & 0xF) - 8) * sc;
+                }
+#pragma unroll
+                for (int t = 0; t < SEQT; t++) {
+                    if (t >= tn) break;
+#pragma unroll
+                    for (int i = 0; i < 32; i++) acc[t] += dv[i] * b2f(xs[t][k0 + i]);
+                }
+            }
+            // scalar tail (< 1024 remaining elements)
+            for (int i = nvec + lane; i < kend; i += 32) {
+                float w = dq_t<4>(wrow, srow, gs, kc + i);
+                if (w != 0.0f) {
+#pragma unroll
+                    for (int t = 0; t < SEQT; t++) acc[t] += w * b2f(xs[t][i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int t = 0; t < SEQT; t++) acc[t] = warp_reduce_sum(acc[t]);
+    if (lane == 0 && row < rows) {
+        for (int t = 0; t < tn; t++) {
+            if (OUT_F32) ((float*)outv)[(size_t)(t0 + t) * rows + row] = acc[t];
+            else ((bf16*)outv)[(size_t)(t0 + t) * rows + row] = f2b(acc[t]);
+        }
+    }
+}
+
+#define GEN_GEMV_Q4V(NAME, OUT_F32, SEQT, KC)                                                     \
+    extern "C" __global__ void NAME(const unsigned char* W, const bf16* x, void* outv, int rows,   \
+                                    int cols, int n, int gs, int row_data, int groups) {          \
+        gemv_q4v_body<OUT_F32, SEQT, KC>(W, x, outv, rows, cols, n, gs, row_data, groups);        \
+    }
+GEN_GEMV_Q4V(k_gemv_q4_t1, 0, 1, 1024)
+GEN_GEMV_Q4V(k_gemv_q4_t8, 0, 8, 512)
+GEN_GEMV_Q4V(k_gemv_q4_t1_f32out, 1, 1, 1024)
+GEN_GEMV_Q4V(k_gemv_q4_t8_f32out, 1, 8, 512)
