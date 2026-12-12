@@ -313,6 +313,26 @@ mod tests {
     }
 
     #[test]
+    fn int4_open_roundtrip_small_cols() {
+        // The PLE table has `cols == head_dim` (128 for the real model, 4 for the
+        // tiny one) and gs = 128, i.e. exactly one group per row.
+        for (out, inn) in [(8usize, 4usize), (8, 128), (3, 1), (5, 200)] {
+            let src = sample(out, inn);
+            let q = Quant::Int4 { gs: 128 };
+            let blob = quantize_from_f32(q, &src, out, inn);
+            assert_eq!(blob.len(), q.blob_len(out, inn), "blob len for ({out},{inn})");
+            let back = dequant_to_f32(q, &blob, out, inn);
+            let scale = src.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+            let mut max_err = 0f32;
+            for (a, b) in src.iter().zip(back.iter()) {
+                assert!(b.is_finite(), "non-finite dequant at ({out},{inn})");
+                max_err = max_err.max((a - b).abs());
+            }
+            assert!(max_err / scale < 0.35, "({out},{inn}) max_err {max_err} scale {scale}");
+        }
+    }
+
+    #[test]
     fn int8_roundtrip_error_is_small() {
         let (out, inn) = (3, 129);
         let src = sample(out, inn);

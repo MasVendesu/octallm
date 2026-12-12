@@ -802,14 +802,14 @@ pub fn quantize_ple_table(
         bail!("PLE table size mismatch: data {} vs {}, scales {} vs {}", data.len(), data_len, scales.len(), scale_len);
     }
     // Write the concatenated table directly (single contiguous blob).
+    //
+    // NOTE: `OctqWriter::finish` sets `data_off = 16 + header_len`, so the payload
+    // must start exactly there — no alignment padding here (a 48-byte pad used to
+    // shift the whole table and every read came back as garbage).
     {
         use std::io::Write;
-        let pad = (64 - (w.pos % 64) as usize) % 64;
-        if pad > 0 {
-            w.f.write_all(&vec![0u8; pad])?;
-            w.pos += pad as u64;
-        }
         let data_off = w.pos;
+        debug_assert_eq!(data_off, 16 + header_len as u64, "PLE payload must follow the header");
         w.f.write_all(&data)?;
         w.f.write_all(&scales)?;
         w.meta.tensors.insert(
