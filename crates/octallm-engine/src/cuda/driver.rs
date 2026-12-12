@@ -54,7 +54,7 @@ impl Arg {
             Arg::U32(v) => (*v as u64).to_le_bytes(),
             Arg::I32(v) => (*v as u64).to_le_bytes(),
             Arg::U64(v) => v.to_le_bytes(),
-            Arg::F32(v) => (*v as u32 as u64).to_le_bytes(),
+            Arg::F32(v) => (v.to_bits() as u64).to_le_bytes(),
             Arg::Ptr(p) => p.to_le_bytes(),
         }
     }
