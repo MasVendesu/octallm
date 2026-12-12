@@ -99,6 +99,7 @@ struct Scratch {
     moe_sorted_tok: ActId,
     moe_sorted_w: ActId,
     moe_sorted_pos: ActId,
+    moe_sorted_expert: ActId,
     moe_act: ActId,
     moe_out_part: ActId,
     shared_gate: ActId,
@@ -490,6 +491,7 @@ impl Backend for CudaBackend {
         let moe_sorted_tok = self.alloc_u32(assignments);
         let moe_sorted_w = self.alloc_f32(assignments);
         let moe_sorted_pos = self.alloc_u32(assignments);
+        let moe_sorted_expert = self.alloc_raw(self.dims.nmax * self.dims.top_k * 4, TDType::U32, self.dims.nmax * self.dims.top_k);
         let moe_act = self.alloc(Shape::new(assignments, dims.moe_intermediate.max(1)));
         let moe_out_part = self.alloc(Shape::new(assignments, dims.hidden_size.max(1)));
         let shared_gate = self.alloc_f32(nmax);
@@ -511,6 +513,7 @@ impl Backend for CudaBackend {
             moe_sorted_tok,
             moe_sorted_w,
             moe_sorted_pos,
+            moe_sorted_expert,
             moe_act,
             moe_out_part,
             shared_gate,
@@ -1757,12 +1760,13 @@ impl Backend for CudaBackend {
         let h = dims.hidden_size;
         let assignments = n * topk;
         let sc = self.sc();
-        let (offsets, cursor, stok, sw, spos, act, opart) = (
+        let (offsets, cursor, stok, sw, spos, sexp, act, opart) = (
             self.ptr(sc.moe_offsets),
             self.ptr(sc.moe_cursor),
             self.ptr(sc.moe_sorted_tok),
             self.ptr(sc.moe_sorted_w),
             self.ptr(sc.moe_sorted_pos),
+            self.ptr(sc.moe_sorted_expert),
             self.ptr(sc.moe_act),
             self.ptr(sc.moe_out_part),
         );
@@ -1782,6 +1786,7 @@ impl Backend for CudaBackend {
                 Arg::Ptr(sw),
                 Arg::Ptr(spos),
                 Arg::Ptr(cursor),
+                Arg::Ptr(sexp),
             ],
         );
         let gu = self.w(gate_up_w);
@@ -1793,15 +1798,16 @@ impl Backend for CudaBackend {
         };
         let _ = self.launch(
             gu_name,
-            (((inter + 7) / 8) as u32, ne as u32, 1),
+            (((inter + 7) / 8) as u32, assignments as u32, 1),
             (256, 1, 1),
             0,
             &[
                 Arg::Ptr(gu_p),
                 Arg::Ptr(self.ptr(x)),
-                Arg::Ptr(offsets),
-                Arg::Ptr(stok),
                 Arg::I32(ne as i32),
+                Arg::Ptr(stok),
+                Arg::Ptr(sexp),
+                Arg::I32(assignments as i32),
                 Arg::I32(inter as i32),
                 Arg::I32(h as i32),
                 Arg::I32(gu_gs as i32),
@@ -1818,15 +1824,16 @@ impl Backend for CudaBackend {
         };
         let _ = self.launch(
             dn_name,
-            (((h + 7) / 8) as u32, ne as u32, 1),
+            (((h + 7) / 8) as u32, assignments as u32, 1),
             (256, 1, 1),
             0,
             &[
                 Arg::Ptr(dn_p),
                 Arg::Ptr(act),
-                Arg::Ptr(offsets),
                 Arg::Ptr(sw),
                 Arg::I32(ne as i32),
+                Arg::Ptr(sexp),
+                Arg::I32(assignments as i32),
                 Arg::I32(inter as i32),
                 Arg::I32(h as i32),
                 Arg::I32(dn_gs as i32),
@@ -1841,7 +1848,6 @@ impl Backend for CudaBackend {
             0,
             &[Arg::Ptr(opart), Arg::Ptr(spos), Arg::I32(n as i32), Arg::I32(topk as i32), Arg::I32(h as i32), Arg::Ptr(self.ptr(out))],
         );
-        let _ = assignments;
     }
 
     fn topk_logits(&mut self, logits: ActId, vals: ActId, ids: ActId, n: usize, vocab: usize, k: usize) {

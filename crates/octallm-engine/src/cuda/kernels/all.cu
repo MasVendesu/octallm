@@ -1547,7 +1547,7 @@ GEN_ROUTER(k_moe_router_f32, 1)
 // counting sort of the (token, expert) assignments: offsets[ne+1], sorted tokens/weights
 extern "C" __global__ void k_moe_setup(const u32* idx, const float* w, int n, int topk, int ne,
                                        u32* offsets, u32* sorted_tok, float* sorted_w, u32* sorted_pos,
-                                       u32* cursor) {
+                                       u32* cursor, u32* sorted_expert) {
     __shared__ u32 cnt[512];
     for (int i = threadIdx.x; i < ne + 1; i += blockDim.x) cnt[i] = 0;
     __syncthreads();
@@ -1570,84 +1570,91 @@ extern "C" __global__ void k_moe_setup(const u32* idx, const float* w, int n, in
         sorted_tok[pos] = (u32)t;
         sorted_w[pos] = w[a];
         sorted_pos[a] = pos;
+        sorted_expert[pos] = (u32)e;
     }
 }
 
-// gate/up expert matvec (grouped by expert): one row-pair per warp iteration.
+// ---------------------------------------------------------------------------
+// Expert MLP, assignment-parallel.
+//
+// The previous version launched grid = (row_tiles, num_experts), i.e. 16 384 blocks
+// for 256 experts x 512 intermediate/8 — but with a small batch almost every block
+// exited immediately (its expert had no assignments). Now one block handles one
+// (assignment, row tile) pair, so the grid is proportional to the real work.
+// ---------------------------------------------------------------------------
 template <int QT>
-__device__ __forceinline__ void moe_gate_up_body(const unsigned char* W, const bf16* x, const u32* offsets,
-                                                 const u32* sorted_tok, int ne, int inter, int h, int gs,
+__device__ __forceinline__ void moe_gate_up_body(const unsigned char* W, const bf16* x, int ne,
+                                                 const u32* sorted_tok, const u32* sorted_expert,
+                                                 int assignments, int inter, int h, int gs,
                                                  int row_data, bf16* act) {
-    int e = blockIdx.y;
-    if (e >= ne) return;
+    int c = blockIdx.y;
+    if (c >= assignments) return;
+    int e = (int)sorted_expert[c];
+    int t = (int)sorted_tok[c];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int start = (int)offsets[e], end = (int)offsets[e + 1];
-    int cnt = end - start;
-    if (cnt == 0) return;
     int groups = (h + gs - 1) / gs;
     size_t total_rows = (size_t)ne * 2 * inter;
     const bf16* scales_base = (const bf16*)(W + total_rows * row_data);
     size_t gate_row = (size_t)e * 2 * inter;
+    const bf16* xr = x + (size_t)t * h;
     for (int r = blockIdx.x * 8 + warp; r < inter; r += 8 * gridDim.x) {
         const unsigned char* wg = W + (gate_row + r) * row_data;
         const unsigned char* wu = W + (gate_row + inter + r) * row_data;
         const bf16* sg = scales_base + (gate_row + r) * groups;
         const bf16* su = scales_base + (gate_row + inter + r) * groups;
-        for (int c = start; c < end; c++) {
-            int t = (int)sorted_tok[c];
-            const bf16* xr = x + (size_t)t * h;
-            float ag = 0.0f, au = 0.0f;
-            for (int i = lane; i < h; i += 32) {
-                float xv = b2f(xr[i]);
-                ag += dq_t<QT>(wg, sg, gs, i) * xv;
-                au += dq_t<QT>(wu, su, gs, i) * xv;
-            }
-            ag = warp_reduce_sum(ag);
-            au = warp_reduce_sum(au);
-            if (lane == 0) act[(size_t)c * inter + r] = f2b(silu_f(ag) * au);
+        float ag = 0.0f, au = 0.0f;
+        for (int i = lane; i < h; i += 32) {
+            float xv = b2f(xr[i]);
+            ag += dq_t<QT>(wg, sg, gs, i) * xv;
+            au += dq_t<QT>(wu, su, gs, i) * xv;
         }
+        ag = warp_reduce_sum(ag);
+        au = warp_reduce_sum(au);
+        if (lane == 0) act[(size_t)c * inter + r] = f2b(silu_f(ag) * au);
     }
 }
 
-template <int QT>
-__device__ __forceinline__ void moe_down_body(const unsigned char* W, const bf16* act, const u32* offsets,
-                                              const float* sorted_w, int ne, int inter, int h, int gs,
-                                              int row_data, bf16* out_part) {
-    int e = blockIdx.y;
-    if (e >= ne) return;
-    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int start = (int)offsets[e], end = (int)offsets[e + 1];
-    if (end <= start) return;
-    int groups = (inter + gs - 1) / gs;
-    const bf16* scales_base = (const bf16*)(W + (size_t)ne * h * row_data);
-    for (int m = blockIdx.x * 8 + warp; m < h; m += 8 * gridDim.x) {
-        const unsigned char* wrow = W + (size_t)(e * h + m) * row_data;
-        const bf16* srow = scales_base + (size_t)(e * h + m) * groups;
-        for (int c = start; c < end; c++) {
-            const bf16* ar = act + (size_t)c * inter;
-            float acc = 0.0f;
-            for (int i = lane; i < inter; i += 32) acc += dq_t<QT>(wrow, srow, gs, i) * b2f(ar[i]);
-            acc = warp_reduce_sum(acc);
-            if (lane == 0) out_part[(size_t)c * h + m] = f2b(acc * sorted_w[c]);
-        }
-    }
-}
-
-#define GEN_MOE(NAME, QT)                                                                         \
-    extern "C" __global__ void NAME(const unsigned char* W, const bf16* x, const u32* offsets,    \
-                                    const u32* sorted_tok, int ne, int inter, int h, int gs,      \
-                                    int row_data, bf16* act) {                                    \
-        moe_gate_up_body<QT>(W, x, offsets, sorted_tok, ne, inter, h, gs, row_data, act);         \
+#define GEN_MOE(NAME, QT)                                                                          \
+    extern "C" __global__ void NAME(const unsigned char* W, const bf16* x, int ne,                 \
+                                    const u32* sorted_tok, const u32* sorted_expert,                \
+                                    int assignments, int inter, int h, int gs, int row_data,       \
+                                    bf16* act) {                                                   \
+        moe_gate_up_body<QT>(W, x, ne, sorted_tok, sorted_expert, assignments, inter, h, gs,       \
+                             row_data, act);                                                       \
     }
 GEN_MOE(k_moe_gate_up_q4, 4)
 GEN_MOE(k_moe_gate_up_q8, 8)
 GEN_MOE(k_moe_gate_up_bf16, 0)
 
-#define GEN_MOE_DOWN(NAME, QT)                                                                    \
-    extern "C" __global__ void NAME(const unsigned char* W, const bf16* act, const u32* offsets,  \
-                                    const float* sorted_w, int ne, int inter, int h, int gs,     \
-                                    int row_data, bf16* out_part) {                               \
-        moe_down_body<QT>(W, act, offsets, sorted_w, ne, inter, h, gs, row_data, out_part);       \
+template <int QT>
+__device__ __forceinline__ void moe_down_body(const unsigned char* W, const bf16* act,
+                                              const float* sorted_w, int ne,
+                                              const u32* sorted_expert, int assignments, int inter,
+                                              int h, int gs, int row_data, bf16* out_part) {
+    int c = blockIdx.y;
+    if (c >= assignments) return;
+    int e = (int)sorted_expert[c];
+    float wgt = sorted_w[c];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int groups = (inter + gs - 1) / gs;
+    const bf16* scales_base = (const bf16*)(W + (size_t)ne * h * row_data);
+    const bf16* ar = act + (size_t)c * inter;
+    for (int m = blockIdx.x * 8 + warp; m < h; m += 8 * gridDim.x) {
+        const unsigned char* wrow = W + (size_t)(e * h + m) * row_data;
+        const bf16* srow = scales_base + (size_t)(e * h + m) * groups;
+        float acc = 0.0f;
+        for (int i = lane; i < inter; i += 32) acc += dq_t<QT>(wrow, srow, gs, i) * b2f(ar[i]);
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) out_part[(size_t)c * h + m] = f2b(acc * wgt);
+    }
+}
+
+#define GEN_MOE_DOWN(NAME, QT)                                                                     \
+    extern "C" __global__ void NAME(const unsigned char* W, const bf16* act, const float* sorted_w,  \
+                                    int ne, const u32* sorted_expert, int assignments, int inter,   \
+                                    int h, int gs, int row_data, bf16* out_part) {                  \
+        moe_down_body<QT>(W, act, sorted_w, ne, sorted_expert, assignments, inter, h, gs,           \
+                          row_data, out_part);                                                      \
     }
 GEN_MOE_DOWN(k_moe_down_q4, 4)
 GEN_MOE_DOWN(k_moe_down_q8, 8)

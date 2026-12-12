@@ -608,7 +608,11 @@ impl Stream {
                 let _ = (self.driver.cuStreamSynchronize)(self.stream);
             }
             let dt = t0.elapsed();
-            if dt.as_micros() > 1000 {
+            let thr: u128 = std::env::var("OCTALLM_TIME_THRESHOLD_US")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1000);
+            if dt.as_micros() > thr {
                 tracing::warn!("slow kernel {name}: {dt:?}");
             }
         }
