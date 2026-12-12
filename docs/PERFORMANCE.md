@@ -71,3 +71,30 @@ octallm serve ... ; curl localhost:8000/metrics     # decode_tps, token counters
 ```
 
 `bench` reports prefill tok/s and pure-decode tok/s (aggregate and per stream).
+
+## Measured on the target hardware (RTX 5090, Q4, int8 KV, 2026-12-12)
+
+Hardware sanity (torch CUDA probe on the same box):
+  D2D copy 4 GB  -> 1522 GB/s      read 4 GB -> 1678 GB/s      bf16 4096^3 matmul -> 212 TFLOPS
+So the card runs at spec; the engine's kernels are the limit.
+
+| batch | decode tok/s (aggregate) | per stream | ms/step |
+|---|---|---|---|
+| 1 | 32.1 | 32.1 | 31 ms |
+| 8 | 247.1 | 30.9 | 32 ms |
+| 16 | 459.7 | 28.7 | 35 ms |
+
+What got us here (in order of impact):
+1. MoE expert-parallel with a compact active-expert list — weights read once per
+   expert instead of once per assignment (8x redundant at batch 16). 212 -> 460 tok/s.
+2. Vectorised int4 GEMV (uint4 = 32 nibbles per lane, one f16 scale per chunk) with
+   per-token-tile specialisations (1/8/16/32).
+3. Fixing correctness bugs that made earlier numbers meaningless (Arg::F32, f16/bF16
+   scales, conv1d state) — a wrong model is fast for the wrong reason.
+
+Remaining known inefficiency (next work, target 1k+):
+* MoE still re-dequantises a row for every assignment of that expert; hoisting the
+  dequantised chunk into shared memory and reusing it should be ~2x on the MoE.
+* The dense GEMV dequantises one element per instruction (~10 instructions/element);
+  int8 activations + `dp4a` would cut that to ~0.4/element (3-5x).
+* CUDA graph for the decode step (730 launches -> 1 replay).
