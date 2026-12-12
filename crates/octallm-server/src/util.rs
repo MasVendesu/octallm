@@ -97,7 +97,7 @@ pub fn load_engine_parts(spec: &LoadSpec<'_>) -> Result<EngineParts> {
         kv_bits,
         kv_in_ram,
         disable_tc: std::env::var("OCTALLM_DISABLE_TC").is_ok(),
-        tc_min_tokens: 64,
+        tc_min_tokens: usize::MAX, // TC GEMM not validated yet
         verbose: spec.verbose,
     };
     let (model, geom) = octallm_engine::load_model(&ModelLoadOptions { load, device, ple_device })?;

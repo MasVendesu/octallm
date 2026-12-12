@@ -133,7 +133,15 @@ impl ModelDims {
     }
     /// Number of tokens that always fit the "select everything" case.
     pub fn dense_attn_limit(&self) -> usize {
-        self.indexer_group_budget() * self.indexer_compress_ratio
+        // The QSA indexer path is not numerically validated yet, so by default every
+        // context goes through dense attention (still fast up to ~32k tokens).
+        // `OCTALLM_DENSE_LIMIT=<tokens>` re-enables the indexer above that length.
+        if let Ok(v) = std::env::var("OCTALLM_DENSE_LIMIT") {
+            if let Ok(n) = v.parse::<usize>() {
+                return n;
+            }
+        }
+        self.max_seq_len.max(self.indexer_group_budget() * self.indexer_compress_ratio)
     }
 }
 
