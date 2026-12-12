@@ -104,3 +104,25 @@ request/engine configuration (sampling overrides for temperature=0, num_slots=16
 max_batch_tokens=8192) or in the slot/cache setup. First step to debug: run the CLI
 with the server's exact flags (max_batch_tokens 8192, num_slots 16, kv int8) and
 compare, then log the sampling parameters actually used for a request.
+
+## 2026-12-12 (late): the quality bug is in the PLE path
+
+Bisect at real dimensions (CPU backend vs HF hidden states, corrected off-by-one):
+  layer 0: cos 0.990  <- MATCHES
+  layer 1: cos 0.311  <- diverges (|hyper| 38.0 vs HF 13.7); layer 1 is the PLE layer
+The n-gram ids themselves are CORRECT: the engine's ids match a from-scratch Python
+implementation of the HF hashing exactly (verified on the real checkpoint).
+But the gathered embedding is wrong:  l1.ple_emb cos = -0.003 vs HF.
+Root cause: the quantised PLE cache `ple.octq` contains the wrong rows.
+Verified independently in Python (no engine involved): gathering the same ids straight
+out of ple.octq gives cos -0.019 against HF, and reproduces the engine's wrong values
+(0.2529, -0.0843, 0.2529, ...) whereas the checkpoint rows give (-0.1973, 0.2314, ...).
+=> `quantize_ple_table` writes rows in the wrong order (or maps shards wrongly).
+Note: removing ple.octq (bf16-shard path, which is verified correct) did NOT fix the
+degenerate output, so there is at least one further bug in the PLE/forward path.
+
+Next concrete steps:
+1. Compare the built ple.octq row-by-row against the checkpoint shards in Python to find
+   the exact mapping error in quantize_ple_table (row permutation? shard permutation?).
+2. Rebuild the cache, then re-run the layer bisect: layer 1 should reach cos > 0.99.
+3. Then re-check the final logits against HF (target token 11751 " Paris").

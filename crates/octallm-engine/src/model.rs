@@ -257,6 +257,9 @@ impl Model {
         if has_ple {
             let mut ids = std::mem::take(&mut self.ngram_scratch);
             crate::loader::compute_ngram_ids(&g, pairs, tokens, &mut ids);
+            if std::env::var_os("OCTALLM_DEBUG_NGRAM").is_some() {
+                tracing::info!("ngram ids[0..16]: {:?}", &ids[..16.min(ids.len())]);
+            }
             self.backend.upload_u32(self.ws.ngram_ids, &ids);
             self.ngram_pairs_scratch = ids;
         }
