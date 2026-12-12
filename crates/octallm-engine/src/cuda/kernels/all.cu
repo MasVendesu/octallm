@@ -1597,13 +1597,19 @@ __device__ __forceinline__ void moe_gate_up_body(const unsigned char* W, const b
     const bf16* scales_base = (const bf16*)(W + total_rows * row_data);
     size_t gate_row = (size_t)e * 2 * inter;
     const bf16* xr = x + (size_t)t * h;
+    // Contiguous per-lane segments: a lane-strided walk over K made each warp read
+    // only 16 bytes per iteration (12% of a cache line) and the expert MLP became
+    // the single most expensive kernel of the decode step.
+    const int seg = (h + 31) / 32;
+    const int i0 = lane * seg;
+    const int i1 = (i0 + seg) < h ? (i0 + seg) : h;
     for (int r = blockIdx.x * 8 + warp; r < inter; r += 8 * gridDim.x) {
         const unsigned char* wg = W + (gate_row + r) * row_data;
         const unsigned char* wu = W + (gate_row + inter + r) * row_data;
         const bf16* sg = scales_base + (gate_row + r) * groups;
         const bf16* su = scales_base + (gate_row + inter + r) * groups;
         float ag = 0.0f, au = 0.0f;
-        for (int i = lane; i < h; i += 32) {
+        for (int i = i0; i < i1; i++) {
             float xv = b2f(xr[i]);
             ag += dq_t<QT>(wg, sg, gs, i) * xv;
             au += dq_t<QT>(wu, su, gs, i) * xv;
@@ -1639,11 +1645,14 @@ __device__ __forceinline__ void moe_down_body(const unsigned char* W, const bf16
     int groups = (inter + gs - 1) / gs;
     const bf16* scales_base = (const bf16*)(W + (size_t)ne * h * row_data);
     const bf16* ar = act + (size_t)c * inter;
+    const int seg = (inter + 31) / 32;
+    const int i0 = lane * seg;
+    const int i1 = (i0 + seg) < inter ? (i0 + seg) : inter;
     for (int m = blockIdx.x * 8 + warp; m < h; m += 8 * gridDim.x) {
         const unsigned char* wrow = W + (size_t)(e * h + m) * row_data;
         const bf16* srow = scales_base + (size_t)(e * h + m) * groups;
         float acc = 0.0f;
-        for (int i = lane; i < inter; i += 32) acc += dq_t<QT>(wrow, srow, gs, i) * b2f(ar[i]);
+        for (int i = i0; i < i1; i++) acc += dq_t<QT>(wrow, srow, gs, i) * b2f(ar[i]);
         acc = warp_reduce_sum(acc);
         if (lane == 0) out_part[(size_t)c * h + m] = f2b(acc * wgt);
     }
