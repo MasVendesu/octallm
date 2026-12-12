@@ -126,3 +126,25 @@ Next concrete steps:
    the exact mapping error in quantize_ple_table (row permutation? shard permutation?).
 2. Rebuild the cache, then re-run the layer bisect: layer 1 should reach cos > 0.99.
 3. Then re-check the final logits against HF (target token 11751 " Paris").
+
+## 2026-12-12: PLE cache bug ROOT CAUSE (quality blocker) - FIXED
+
+`quantize_ple_table` aligned the payload with `pad = (64 - pos % 64) % 64` before
+writing it, but `OctqWriter::finish` unconditionally sets `data_off = 16 + header_len`.
+For the PLE table that meant the header advertised a data offset 48 bytes before the
+real payload, so every gather read shifted garbage (NaN / constant rows) - the whole
+PLE contribution was noise, layer 1 exploded and the model degenerated.
+
+Fix: no padding (the payload must start right after the header, which is what
+`finish` records). Guarded by `debug_assert_eq!(data_off, 16 + header_len)`.
+
+Reproduction: `cargo test -p octallm-engine --release --test ple_roundtrip`
+- it quantises the tiny model's PLE shards, loads the cache back and compares rows
+- before the fix: relative L2 = NaN, worst row error 1.1e8
+- after:   relative L2 = 0.053 (int4 quantisation noise), test passes in ~10 ms
+
+Note: the weights cache was never affected (its payload starts exactly at the header
+end), which is why only the PLE path was wrong.
+
+Next: rebuild the PLE cache on the GPU host (`octallm quantize --quant q4 --ple-quant q4`)
+and re-check the logits against HF (target: token 11751 " Paris").
