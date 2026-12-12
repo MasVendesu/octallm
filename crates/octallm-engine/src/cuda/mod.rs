@@ -100,6 +100,8 @@ struct Scratch {
     moe_sorted_w: ActId,
     moe_sorted_pos: ActId,
     moe_sorted_expert: ActId,
+    moe_active: ActId,
+    moe_active_count: ActId,
     moe_act: ActId,
     moe_out_part: ActId,
     shared_gate: ActId,
@@ -419,11 +421,17 @@ impl CudaBackend {
         }
         let vec_ok = gs % 32 == 0;
         let name = match (qt, f32out) {
-            (4, false) if vec_ok => {
-                if n >= 8 { "k_gemv_q4_t8" } else { "k_gemv_q4_t1" }
-            }
-            (4, true) if vec_ok => {
-                if n >= 8 { "k_gemv_q4_t8_f32out" } else { "k_gemv_q4_t1_f32out" }
+            (4, false) if vec_ok => match n {
+                0..=1 => "k_gemv_q4_t1",
+                2..=8 => "k_gemv_q4_t8",
+                9..=16 => "k_gemv_q4_t16",
+                _ => "k_gemv_q4_t32",
+            },
+            (4, true) if vec_ok => match n {
+                0..=1 => "k_gemv_q4_t1_f32out",
+                2..=8 => "k_gemv_q4_t8_f32out",
+                9..=16 => "k_gemv_q4_t16_f32out",
+                _ => "k_gemv_q4_t32_f32out",
             }
             (4, false) => "k_gemv_q4",
             (8, false) => "k_gemv_q8",
@@ -435,7 +443,15 @@ impl CudaBackend {
             _ => "k_gemv_f32w_f32out",
         };
         // the specialised q4 kernels tile 1 or 8 tokens per block
-        let seq_tile = if name.ends_with("_t1") || name.ends_with("_t1_f32out") { 1 } else { 8 };
+        let seq_tile = if name.ends_with("_t32") || name.ends_with("_t32_f32out") {
+            32
+        } else if name.ends_with("_t16") || name.ends_with("_t16_f32out") {
+            16
+        } else if name.ends_with("_t1") || name.ends_with("_t1_f32out") {
+            1
+        } else {
+            8
+        };
         let grid = (((rows + 7) / 8) as u32, ((n + seq_tile - 1) / seq_tile) as u32, 1);
         self.launch(
             name,
@@ -501,6 +517,8 @@ impl Backend for CudaBackend {
         let moe_sorted_w = self.alloc_f32(assignments);
         let moe_sorted_pos = self.alloc_u32(assignments);
         let moe_sorted_expert = self.alloc_raw(self.dims.nmax * self.dims.top_k * 4, TDType::U32, self.dims.nmax * self.dims.top_k);
+        let moe_active = self.alloc_u32(self.dims.num_experts);
+        let moe_active_count = self.alloc_u32(1);
         let moe_act = self.alloc(Shape::new(assignments, dims.moe_intermediate.max(1)));
         let moe_out_part = self.alloc(Shape::new(assignments, dims.hidden_size.max(1)));
         let shared_gate = self.alloc_f32(nmax);
@@ -523,6 +541,8 @@ impl Backend for CudaBackend {
             moe_sorted_w,
             moe_sorted_pos,
             moe_sorted_expert,
+            moe_active,
+            moe_active_count,
             moe_act,
             moe_out_part,
             shared_gate,
@@ -1769,13 +1789,15 @@ impl Backend for CudaBackend {
         let h = dims.hidden_size;
         let assignments = n * topk;
         let sc = self.sc();
-        let (offsets, cursor, stok, sw, spos, sexp, act, opart) = (
+        let (offsets, cursor, stok, sw, spos, sexp, actv, actc, act, opart) = (
             self.ptr(sc.moe_offsets),
             self.ptr(sc.moe_cursor),
             self.ptr(sc.moe_sorted_tok),
             self.ptr(sc.moe_sorted_w),
             self.ptr(sc.moe_sorted_pos),
             self.ptr(sc.moe_sorted_expert),
+            self.ptr(sc.moe_active),
+            self.ptr(sc.moe_active_count),
             self.ptr(sc.moe_act),
             self.ptr(sc.moe_out_part),
         );
@@ -1796,6 +1818,8 @@ impl Backend for CudaBackend {
                 Arg::Ptr(spos),
                 Arg::Ptr(cursor),
                 Arg::Ptr(sexp),
+                Arg::Ptr(actv),
+                Arg::Ptr(actc),
             ],
         );
         let gu = self.w(gate_up_w);
@@ -1809,16 +1833,17 @@ impl Backend for CudaBackend {
         };
         let _ = self.launch(
             gu_name,
-            (((inter + 7) / 8) as u32, assignments as u32, 1),
+            (((inter + 7) / 8) as u32, ne as u32, 1),
             (256, 1, 1),
             0,
             &[
                 Arg::Ptr(gu_p),
                 Arg::Ptr(self.ptr(x)),
                 Arg::I32(ne as i32),
+                Arg::Ptr(offsets),
                 Arg::Ptr(stok),
-                Arg::Ptr(sexp),
-                Arg::I32(assignments as i32),
+                Arg::Ptr(actv),
+                Arg::Ptr(actc),
                 Arg::I32(inter as i32),
                 Arg::I32(h as i32),
                 Arg::I32(gu_gs as i32),
@@ -1837,7 +1862,7 @@ impl Backend for CudaBackend {
         };
         let _ = self.launch(
             dn_name,
-            (((h + 7) / 8) as u32, assignments as u32, 1),
+            (((h + 7) / 8) as u32, ne as u32, 1),
             (256, 1, 1),
             0,
             &[
@@ -1845,8 +1870,9 @@ impl Backend for CudaBackend {
                 Arg::Ptr(act),
                 Arg::Ptr(sw),
                 Arg::I32(ne as i32),
-                Arg::Ptr(sexp),
-                Arg::I32(assignments as i32),
+                Arg::Ptr(offsets),
+                Arg::Ptr(actv),
+                Arg::Ptr(actc),
                 Arg::I32(inter as i32),
                 Arg::I32(h as i32),
                 Arg::I32(dn_gs as i32),
