@@ -32,3 +32,32 @@ Next step: dump per-layer hidden states from both sides and find the first diver
 prefill 345 tok/s, decode 27.8 tok/s (was 12 / 5.7 before the hc_mix + topk fixes).
 Decode is launch-bound (~730 kernels/token, 6.4 us host each) -> CUDA graphs is the next big win.
 REMOVE OCTALLM_SYNC_EACH/LAUNCH_STATS/TIME_EACH debug hooks from production paths.
+
+## Update: bisect per layer + per stage (HF reference on the same instance)
+
+Reference: `/root/hf_ref.py` (logits) and `/root/hf_layers.py` (41 hidden states, 8192 dims each
+= the 4-stream hyper state) using `transformers` 5.27 + torch 2.15 CPU on 472 GB RAM.
+
+Engine dumps: `OCTALLM_DUMP_LAYERS=<dir>` (per-layer hyper state) and
+`OCTALLM_DUMP_PARTS=<dir>` (layer-0 intermediates).
+
+### Verified CORRECT against HF (cosine on the real checkpoint)
+| stage | cosine |
+|---|---|
+| initial hyper state | 0.988 |
+| hyper-connection mixer (`mixed`) | 0.978 |
+| injection weights (`inj`) | 0.998 |
+| `in_proj_qkv` / `in_proj_b` / `in_proj_a` | 0.9999 |
+| GatedDeltaNet rule (given our inputs vs HF `torch_recurrent_gated_delta_rule`) | **0.999999** |
+
+### The remaining bug
+`la_conv` (conv1d+silu output) differs between our CPU and CUDA backends:
+  cos(CPU, GPU) = 0.837; token 0 matches (0.9999) but from token 1 on the GPU
+  output is ~half the CPU magnitude (e.g. |cpu| token4 = 14.1 vs |gpu| = 7.35).
+=> `k_conv1d_silu` state handling (shift/append or the state slice pointer) is wrong,
+   while CPU matches the formula exactly (checked: cos(la_norm, formula) = 1.000000 on CPU).
+   Consequence: attention branch output ~1.66x off -> layer-0 hyper state wrong -> garbage logits.
+
+### Next concrete step
+Unit-test `k_conv1d_silu` against the CPU `conv1d_silu` on synthetic data (channels=8192,
+k=4, dilation=1, 5 tokens, zero state), and check the state slice offset for state_idx=0 vs 1.

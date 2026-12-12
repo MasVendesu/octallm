@@ -186,10 +186,33 @@ impl Model {
             ngram_pairs_scratch: Vec::new(),
             dump_layers: std::env::var_os("OCTALLM_DUMP_LAYERS").is_some(),
             layer_dumps: Vec::new(),
-            dump_parts: false,
+            dump_parts: std::env::var_os("OCTALLM_DUMP_PARTS").is_some(),
             parts: Vec::new(),
             ple_scratch: Vec::new(),
         })
+    }
+
+    fn dump_stage(&self, name: &str, id: ActId, len: usize) {
+        if let Some(dir) = std::env::var_os("OCTALLM_DUMP_PARTS") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, vals) in self.parts.iter() {
+                let mut buf = Vec::with_capacity(vals.len() * 4);
+                for v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                let _ = std::fs::write(dir.join(format!("{name}.f32")), buf);
+            }
+            tracing::info!("wrote {} part dumps to {}", self.parts.len(), dir.display());
+        }
+        if let Some(dir) = std::env::var_os("OCTALLM_DUMP_LAYERS") {
+            let v = self.backend.download_f32(id, len);
+            let mut buf = Vec::with_capacity(v.len() * 4);
+            for x in &v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+            let _ = std::fs::write(std::path::PathBuf::from(dir).join(format!("{name}.f32")), buf);
+        }
     }
 
     fn dump(&mut self, name: &str, id: ActId, len: usize) {
@@ -547,6 +570,18 @@ impl Model {
             TOPK_LOGITS,
         );
         self.backend.check("final.topk_logits")?;
+        if let Some(dir) = std::env::var_os("OCTALLM_DUMP_PARTS") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, vals) in self.parts.iter() {
+                let mut buf = Vec::with_capacity(vals.len() * 4);
+                for v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                let _ = std::fs::write(dir.join(format!("{name}.f32")), buf);
+            }
+            tracing::info!("wrote {} part dumps to {}", self.parts.len(), dir.display());
+        }
         if let Some(dir) = std::env::var_os("OCTALLM_DUMP_LAYERS") {
             let dir = std::path::PathBuf::from(dir);
             let _ = std::fs::create_dir_all(&dir);
