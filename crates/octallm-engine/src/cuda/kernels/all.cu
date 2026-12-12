@@ -1826,3 +1826,119 @@ extern "C" __global__ void k_argmax(const float* logits, int n, int vocab, u32* 
         out[row] = mi;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Vectorised int4 expert MLP (gs % 32 == 0).
+//
+// The scalar dequant path costs ~10 instructions per weight element, which made
+// these kernels the dominant cost of a decode step (they ran at ~60 GB/s on a
+// 1.8 TB/s card). Here each lane loads one uint4 (16 B = 32 nibbles) per step,
+// so a warp reads 512 contiguous bytes and one f16 scale covers the whole chunk.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void dq32_q4(const unsigned char* row, const bf16* srow, int gs, int k0,
+                                        float* out) {
+    uint4 v = *(const uint4*)(row + (k0 >> 1));
+    float s = f16_bits_to_f32_dev(((const unsigned short*)srow)[k0 / gs]);
+    const unsigned* u = (const unsigned*)&v;
+#pragma unroll
+    for (int w = 0; w < 4; w++) {
+        unsigned word = u[w];
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            int n = (int)((word >> (4 * i)) & 0xF) - 8;
+            out[w * 8 + i] = (float)n * s;
+        }
+    }
+}
+
+extern "C" __global__ void k_moe_gate_up_q4v(const unsigned char* W, const bf16* x, int ne,
+                                             const u32* sorted_tok, const u32* sorted_expert,
+                                             int assignments, int inter, int h, int gs, int row_data,
+                                             bf16* act) {
+    int c = blockIdx.y;
+    if (c >= assignments) return;
+    int e = (int)sorted_expert[c];
+    int t = (int)sorted_tok[c];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int groups = (h + gs - 1) / gs;
+    const bf16* scales_base = (const bf16*)(W + (size_t)ne * 2 * inter * row_data);
+    size_t gate_row = (size_t)e * 2 * inter;
+    const bf16* xr = x + (size_t)t * h;
+    for (int r = blockIdx.x * 8 + warp; r < inter; r += 8 * gridDim.x) {
+        const unsigned char* wg = W + (gate_row + r) * row_data;
+        const unsigned char* wu = W + (gate_row + inter + r) * row_data;
+        const bf16* sg = scales_base + (gate_row + r) * groups;
+        const bf16* su = scales_base + (gate_row + inter + r) * groups;
+        float ag = 0.0f, au = 0.0f;
+        float dv[32];
+        // Issue every 16-byte load of the row before using any of them: with only one
+        // load in flight per lane the kernel is HBM-latency bound (~70 GB/s measured).
+        uint4 vg[2], vu[2];
+        float sgc[2], suc[2];
+        int nchunk = 0;
+#pragma unroll
+        for (int c2 = 0; c2 < 2; c2++) {
+            int k0 = c2 * 1024 + lane * 32;
+            if (k0 < h) {
+                vg[c2] = *(const uint4*)(wg + (k0 >> 1));
+                vu[c2] = *(const uint4*)(wu + (k0 >> 1));
+                sgc[c2] = f16_bits_to_f32_dev(((const unsigned short*)sg)[k0 / gs]);
+                suc[c2] = f16_bits_to_f32_dev(((const unsigned short*)su)[k0 / gs]);
+                nchunk = c2 + 1;
+            }
+        }
+#pragma unroll
+        for (int c2 = 0; c2 < 2; c2++) {
+            if (c2 >= nchunk) break;
+            int k0 = c2 * 1024 + lane * 32;
+            const unsigned* g4 = (const unsigned*)&vg[c2];
+            const unsigned* u4 = (const unsigned*)&vu[c2];
+            float sgl = sgc[c2], sul = suc[c2];
+#pragma unroll
+            for (int w = 0; w < 4; w++) {
+                unsigned gw = g4[w], uw = u4[w];
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    int gi = (int)((gw >> (4 * i)) & 0xF) - 8;
+                    int ui = (int)((uw >> (4 * i)) & 0xF) - 8;
+                    float xv = b2f(xr[k0 + w * 8 + i]);
+                    ag += (float)gi * sgl * xv;
+                    au += (float)ui * sul * xv;
+                }
+            }
+        }
+        (void)dv;
+        ag = warp_reduce_sum(ag);
+        au = warp_reduce_sum(au);
+        if (lane == 0) act[(size_t)c * inter + r] = f2b(silu_f(ag) * au);
+    }
+}
+
+extern "C" __global__ void k_moe_down_q4v(const unsigned char* W, const bf16* act,
+                                          const float* sorted_w, int ne, const u32* sorted_expert,
+                                          int assignments, int inter, int h, int gs, int row_data,
+                                          bf16* out_part) {
+    int c = blockIdx.y;
+    if (c >= assignments) return;
+    int e = (int)sorted_expert[c];
+    float wgt = sorted_w[c];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int groups = (inter + gs - 1) / gs;
+    const bf16* scales_base = (const bf16*)(W + (size_t)ne * h * row_data);
+    const bf16* ar = act + (size_t)c * inter;
+    for (int m = blockIdx.x * 8 + warp; m < h; m += 8 * gridDim.x) {
+        const unsigned char* wrow = W + (size_t)(e * h + m) * row_data;
+        const bf16* srow = scales_base + (size_t)(e * h + m) * groups;
+        float acc = 0.0f;
+        float dv[32];
+        for (int base = 0; base < inter; base += 1024) {
+            int k0 = base + lane * 32;
+            if (k0 >= inter) break;
+            dq32_q4(wrow, srow, gs, k0, dv);
+#pragma unroll
+            for (int i = 0; i < 32; i++) acc += dv[i] * b2f(ar[k0 + i]);
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) out_part[(size_t)c * h + m] = f2b(acc * wgt);
+    }
+}

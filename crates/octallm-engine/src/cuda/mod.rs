@@ -1791,7 +1791,9 @@ impl Backend for CudaBackend {
         );
         let gu = self.w(gate_up_w);
         let (gu_p, gu_gs, gu_rd) = (gu.ptr, gu.quant.group(), gu.row_data);
+        let vec_ok = gu_gs % 32 == 0;
         let gu_name = match gu.quant {
+            Quant::Int4 { .. } if vec_ok => "k_moe_gate_up_q4v",
             Quant::Int4 { .. } => "k_moe_gate_up_q4",
             Quant::Int8 { .. } => "k_moe_gate_up_q8",
             _ => "k_moe_gate_up_bf16",
@@ -1817,7 +1819,9 @@ impl Backend for CudaBackend {
         );
         let dn = self.w(down_w);
         let (dn_p, dn_gs, dn_rd) = (dn.ptr, dn.quant.group(), dn.row_data);
+        let dn_vec_ok = dn_gs % 32 == 0;
         let dn_name = match dn.quant {
+            Quant::Int4 { .. } if dn_vec_ok => "k_moe_down_q4v",
             Quant::Int4 { .. } => "k_moe_down_q4",
             Quant::Int8 { .. } => "k_moe_down_q8",
             _ => "k_moe_down_bf16",
