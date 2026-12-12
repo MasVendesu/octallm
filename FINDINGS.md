@@ -91,3 +91,16 @@ channels=4, k=4, dilation=1, 5 tokens, zero initial state:
 Next: instrument the state pointer (print the first 3 values after each token) or write with a
 volatile store to rule out compiler dead-store elimination; check that `state_stride` and the
 `off` byte offset address the same region that is read.
+
+## Open issue (2026-12-12): server path degenerate while the CLI path is coherent
+
+`octallm generate --raw-ids 760,6511,314,9338,369` gives coherent text
+("its France, 1. 2 France"), but the same prompt through the running server
+(`/v1/completions` and `/v1/chat/completions`, temperature 0, max_tokens 10)
+returns the degenerate repetition "angularangularangular...".
+
+Both use the same engine and kernels, so the difference must be in the server-side
+request/engine configuration (sampling overrides for temperature=0, num_slots=16,
+max_batch_tokens=8192) or in the slot/cache setup. First step to debug: run the CLI
+with the server's exact flags (max_batch_tokens 8192, num_slots 16, kv int8) and
+compare, then log the sampling parameters actually used for a request.
